@@ -42,6 +42,32 @@ uv run python manage.py test
 uv run ruff check . && uv run ruff format --check .
 ```
 
+## Adding events
+
+Events are loaded from CSV batch files rather than entered one at a time. Each
+batch is committed under `events/batches/`, so the calendar's data can be rebuilt
+from the repo:
+
+```bash
+uv run python manage.py import_events events/batches/2026-12-05.csv --dry-run
+uv run python manage.py import_events events/batches/2026-12-05.csv
+```
+
+Columns — the first three are required, the rest optional:
+
+| Column | Content |
+| --- | --- |
+| `indicator` | Exact indicator name, e.g. `Unemployment Rate` |
+| `reference_period` | First day of the reference month or quarter, `YYYY-MM-DD` |
+| `release_at` | Publication time in Sydney time, `YYYY-MM-DD HH:MM` |
+| `actual`, `previous`, `consensus` | The three data points |
+| `source_url`, `notes` | Where the figures came from |
+
+Rows are matched on `(indicator, reference_period)`, so re-running a batch — or
+re-running it with actuals filled in — updates in place instead of duplicating.
+A blank cell never clears a stored value. Nothing is written unless every row
+validates; `--dry-run` shows what would change.
+
 ## Environment variables
 
 Development works out of the box with sensible defaults (console email backend,

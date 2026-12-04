@@ -1,12 +1,16 @@
-"""Tests: site smoke tests, models, seed command, admin, and calendar views."""
+"""Tests: site smoke tests, models, management commands, admin, and calendar views."""
 
-from datetime import date, datetime, timedelta
+import tempfile
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from io import StringIO
+from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
 
 from django.contrib.auth import get_user_model
 from django.core import management
+from django.core.management.base import CommandError
 from django.db import IntegrityError
 from django.test import TestCase
 from django.utils import timezone
@@ -163,6 +167,253 @@ class SeedIndicatorsCommandTests(TestCase):
         management.call_command("seed_indicators")
         indicator.refresh_from_db()
         self.assertFalse(indicator.is_active)
+
+
+IMPORT_HEADER = "indicator,reference_period,release_at,actual,previous,consensus,source_url,notes\n"
+
+
+def csv_row(
+    indicator: str,
+    reference_period: str,
+    release_at: str,
+    actual: str = "",
+    previous: str = "",
+    consensus: str = "",
+    source_url: str = "",
+    notes: str = "",
+) -> str:
+    """One import_events data line in the canonical column order."""
+    return (
+        f"{indicator},{reference_period},{release_at},"
+        f"{actual},{previous},{consensus},{source_url},{notes}\n"
+    )
+
+
+class ImportEventsCommandTests(TestCase):
+    """`import_events`: CSV upsert keyed on (indicator, reference_period)."""
+
+    @classmethod
+    def setUpTestData(cls) -> None:
+        cls.monthly = Indicator.objects.create(
+            name="Unemployment Rate",
+            frequency=Indicator.Frequency.MONTHLY,
+            measure=Indicator.Measure.LEVEL,
+            unit="%",
+            source=Indicator.Source.ABS,
+            source_release="Labour Force, Australia",
+        )
+        cls.quarterly = Indicator.objects.create(
+            name="Gross Domestic Product (QoQ)",
+            frequency=Indicator.Frequency.QUARTERLY,
+            measure=Indicator.Measure.QOQ,
+            unit="%",
+            source=Indicator.Source.ABS,
+            source_release="Australian National Accounts",
+        )
+
+    def run_import(self, *files: str, **options: object) -> str:
+        """Write each CSV body to its own temp file and import them all."""
+        out = StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for number, body in enumerate(files, start=1):
+                path = Path(tmp) / f"batch-{number}.csv"
+                path.write_text(body, encoding="utf-8")
+                paths.append(path)
+            management.call_command("import_events", *paths, stdout=out, **options)
+        return out.getvalue()
+
+    def assert_rejected(self, *files: str) -> str:
+        """The load must fail, list every problem, and write nothing."""
+        with self.assertRaises(CommandError) as caught:
+            self.run_import(*files)
+        self.assertEqual(Event.objects.count(), 0)
+        return str(caught.exception)
+
+    def test_creates_events_in_sydney_time(self) -> None:
+        out = self.run_import(
+            IMPORT_HEADER
+            + csv_row(
+                "Unemployment Rate",
+                "2026-10-01",
+                "2026-11-19 11:30",
+                previous="4.7",
+                consensus="4.5",
+                source_url="https://example.org/lf",
+            )
+        )
+        event = Event.objects.get(indicator=self.monthly, reference_period=date(2026, 10, 1))
+        self.assertEqual(event.release_at, sydney_datetime(2026, 11, 19, 11, 30))
+        self.assertIsNone(event.actual)
+        self.assertEqual(event.previous, Decimal("4.7"))
+        self.assertEqual(event.consensus, Decimal("4.5"))
+        self.assertEqual(event.source_url, "https://example.org/lf")
+        self.assertIn("1 created, 0 updated, 0 unchanged", out)
+
+    def test_release_times_follow_sydney_daylight_saving(self) -> None:
+        self.run_import(
+            IMPORT_HEADER
+            + csv_row("Unemployment Rate", "2026-06-01", "2026-07-16 11:30")
+            + csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30")
+        )
+        july = Event.objects.get(reference_period=date(2026, 6, 1)).release_at
+        november = Event.objects.get(reference_period=date(2026, 10, 1)).release_at
+        # 11:30 in Sydney is 01:30 UTC under AEST and 00:30 UTC under AEDT.
+        self.assertEqual(july.astimezone(UTC).strftime("%H:%M"), "01:30")
+        self.assertEqual(november.astimezone(UTC).strftime("%H:%M"), "00:30")
+
+    def test_rerunning_a_batch_changes_nothing(self) -> None:
+        batch = (
+            IMPORT_HEADER
+            + csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30", previous="4.7")
+            + csv_row("Gross Domestic Product (QoQ)", "2026-07-01", "2026-12-02 11:30")
+        )
+        self.run_import(batch)
+        out = self.run_import(batch)
+        self.assertEqual(Event.objects.count(), 2)
+        self.assertIn("0 created, 0 updated, 2 unchanged", out)
+
+    def test_rerun_fills_in_values_and_leaves_the_rest(self) -> None:
+        before = csv_row(
+            "Unemployment Rate", "2026-10-01", "2026-11-19 11:30", previous="4.7", consensus="4.7"
+        )
+        after = csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30", "4.9", "4.7", "4.7")
+        self.run_import(IMPORT_HEADER + before)
+        out = self.run_import(IMPORT_HEADER + after)
+        event = Event.objects.get(reference_period=date(2026, 10, 1))
+        self.assertEqual(event.actual, Decimal("4.9"))
+        self.assertEqual(event.previous, Decimal("4.7"))
+        self.assertEqual(Event.objects.count(), 1)
+        self.assertIn("1 updated", out)
+        self.assertIn("actual: — → 4.9", out)
+
+    def test_blank_cells_never_clear_stored_values(self) -> None:
+        full = csv_row(
+            "Unemployment Rate",
+            "2026-10-01",
+            "2026-11-19 11:30",
+            "4.9",
+            "4.7",
+            "4.7",
+            "https://example.org/lf",
+            "revised",
+        )
+        self.run_import(IMPORT_HEADER + full)
+        self.run_import(
+            IMPORT_HEADER + csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30")
+        )
+        event = Event.objects.get(reference_period=date(2026, 10, 1))
+        self.assertEqual(
+            (event.actual, event.previous, event.consensus),
+            (Decimal("4.9"), Decimal("4.7"), Decimal("4.7")),
+        )
+        self.assertEqual(event.source_url, "https://example.org/lf")
+        self.assertEqual(event.notes, "revised")
+
+    def test_rescheduled_release_time_is_applied(self) -> None:
+        self.run_import(
+            IMPORT_HEADER + csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30")
+        )
+        self.run_import(
+            IMPORT_HEADER + csv_row("Unemployment Rate", "2026-10-01", "2026-11-20 11:30")
+        )
+        event = Event.objects.get(reference_period=date(2026, 10, 1))
+        self.assertEqual(event.release_at, sydney_datetime(2026, 11, 20, 11, 30))
+        self.assertEqual(Event.objects.count(), 1)
+
+    def test_loads_several_files_in_one_run(self) -> None:
+        out = self.run_import(
+            IMPORT_HEADER + csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30"),
+            IMPORT_HEADER + csv_row("Unemployment Rate", "2026-11-01", "2026-12-17 11:30"),
+        )
+        self.assertEqual(Event.objects.count(), 2)
+        self.assertIn("2 created", out)
+
+    def test_dry_run_reports_changes_without_writing(self) -> None:
+        self.run_import(
+            IMPORT_HEADER + csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30")
+        )
+        out = self.run_import(
+            IMPORT_HEADER
+            + csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30", actual="4.9")
+            + csv_row("Unemployment Rate", "2026-11-01", "2026-12-17 11:30"),
+            dry_run=True,
+        )
+        self.assertEqual(Event.objects.count(), 1)
+        self.assertIsNone(Event.objects.get(reference_period=date(2026, 10, 1)).actual)
+        self.assertIn("DRY RUN", out)
+        self.assertIn("actual: — → 4.9", out)
+        self.assertIn("1 created, 1 updated", out)
+
+    def test_unknown_indicator_rejects_the_whole_load(self) -> None:
+        message = self.assert_rejected(
+            IMPORT_HEADER
+            + csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30")
+            + csv_row("Not An Indicator", "2026-10-01", "2026-11-19 11:30")
+        )
+        self.assertIn("Nothing was imported", message)
+        self.assertIn("batch-1.csv:3: unknown indicator 'Not An Indicator'", message)
+
+    def test_inactive_indicator_is_rejected(self) -> None:
+        Indicator.objects.create(
+            name="Retired Series",
+            frequency=Indicator.Frequency.MONTHLY,
+            measure=Indicator.Measure.LEVEL,
+            unit="%",
+            source=Indicator.Source.ABS,
+            source_release="Test Release",
+            is_active=False,
+        )
+        message = self.assert_rejected(
+            IMPORT_HEADER + csv_row("Retired Series", "2026-10-01", "2026-11-19 11:30")
+        )
+        self.assertIn("'Retired Series' is inactive", message)
+
+    def test_every_bad_row_is_reported(self) -> None:
+        message = self.assert_rejected(
+            IMPORT_HEADER
+            + csv_row("Unemployment Rate", "2026-10-15", "2026-11-19 11:30")
+            + csv_row("Unemployment Rate", "2026-11-01", "19/11/2026")
+            + csv_row("Unemployment Rate", "2026-12-01", "2026-12-17 11:30", actual="4.9%")
+        )
+        self.assertIn("batch-1.csv:2: reference_period must be the first day", message)
+        self.assertIn("batch-1.csv:3: release_at must be", message)
+        self.assertIn("batch-1.csv:4: actual must be a number", message)
+
+    def test_quarterly_reference_period_must_start_a_quarter(self) -> None:
+        message = self.assert_rejected(
+            IMPORT_HEADER
+            + csv_row("Gross Domestic Product (QoQ)", "2026-08-01", "2026-12-02 11:30")
+        )
+        self.assertIn("must start a quarter", message)
+
+    def test_release_cannot_precede_its_reference_period(self) -> None:
+        message = self.assert_rejected(
+            IMPORT_HEADER + csv_row("Unemployment Rate", "2026-10-01", "2026-09-30 11:30")
+        )
+        self.assertIn("release_at is before its reference period", message)
+
+    def test_duplicate_key_within_a_file_is_rejected(self) -> None:
+        row = csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30")
+        message = self.assert_rejected(IMPORT_HEADER + row + row)
+        self.assertIn("batch-1.csv:3: duplicate of line 2", message)
+
+    def test_header_must_match_the_expected_columns(self) -> None:
+        message = self.assert_rejected("indicator,reference_period,release_at,conensus\n")
+        self.assertIn("unexpected column(s): conensus", message)
+        message = self.assert_rejected("indicator,reference_period\n")
+        self.assertIn("missing column(s): release_at", message)
+
+    def test_extra_cells_are_rejected(self) -> None:
+        row = csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30")
+        message = self.assert_rejected(IMPORT_HEADER + row.rstrip("\n") + ",stray\n")
+        self.assertIn("batch-1.csv:2: more cells than columns", message)
+
+    def test_missing_file_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(CommandError) as caught:
+                management.call_command("import_events", Path(tmp) / "nope.csv", stdout=StringIO())
+        self.assertIn("nope.csv", str(caught.exception))
 
 
 class EventListViewTests(TestCase):
