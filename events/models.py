@@ -18,6 +18,7 @@ class Indicator(models.Model):
     class Frequency(models.TextChoices):
         MONTHLY = "monthly", "Monthly"
         QUARTERLY = "quarterly", "Quarterly"
+        IRREGULAR = "irregular", "Irregular"
 
     class Measure(models.TextChoices):
         MOM = "mom", "vs previous month"
@@ -33,6 +34,8 @@ class Indicator(models.Model):
         TD_MI = "td_mi", "TD Securities-Melbourne Institute"
         AI_GROUP = "ai_group", "Ai Group"
         COTALITY = "cotality", "Cotality"
+        NAB = "nab", "National Australia Bank"
+        ANZ = "anz", "ANZ"
 
     name = models.CharField(
         max_length=200,
