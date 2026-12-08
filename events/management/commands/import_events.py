@@ -109,7 +109,10 @@ def parse_row(
 def read_batch(
     path: Path, indicators: dict[str, Indicator], seen: dict
 ) -> tuple[list[ParsedRow], list[str]]:
-    """Parse and validate one CSV file. ``seen`` carries row numbers across files."""
+    """Parse and validate one CSV file.
+
+    ``seen`` remembers where each key first appeared, across every file in the run.
+    """
     rows: list[ParsedRow] = []
     errors: list[str] = []
     try:
@@ -128,7 +131,11 @@ def read_batch(
                 if record.get(None):
                     errors.append(f"{path}:{reader.line_num}: more cells than columns")
                     continue
-                cells = {key: (value or "").strip() for key, value in record.items()}
+                # Keyed by the stripped names the header was checked against, so a
+                # padded header ("actual ") can't hide a cell from parse_row.
+                cells = {
+                    (key or "").strip(): (value or "").strip() for key, value in record.items()
+                }
                 if not any(cells.values()):
                     continue
                 row, error = parse_row(cells, indicators)
@@ -137,12 +144,13 @@ def read_batch(
                     continue
                 key = (row.indicator.pk, row.reference_period)
                 if key in seen:
+                    first_path, first_line = seen[key]
                     errors.append(
-                        f"{path}:{reader.line_num}: duplicate of line {seen[key]} "
+                        f"{path}:{reader.line_num}: duplicate of {first_path}:{first_line} "
                         "(same indicator and reference period)"
                     )
                     continue
-                seen[key] = reader.line_num
+                seen[key] = (path, reader.line_num)
                 rows.append(row)
     except OSError as exc:
         errors.append(f"{path}: {exc.strerror or exc}")
@@ -197,7 +205,8 @@ def _apply(rows: list[ParsedRow], write: bool, out) -> tuple[int, int, int]:
             if write:
                 for field, value in changes.items():
                     setattr(event, field, value)
-                event.save(update_fields=list(changes))
+                # auto_now only fires for the fields named here.
+                event.save(update_fields=[*changes, "updated_at"])
         else:
             unchanged += 1
     return created, updated, unchanged

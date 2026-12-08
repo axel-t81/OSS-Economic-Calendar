@@ -321,6 +321,21 @@ class ImportEventsCommandTests(TestCase):
         self.assertEqual(event.release_at, sydney_datetime(2026, 11, 20, 11, 30))
         self.assertEqual(Event.objects.count(), 1)
 
+    def test_imported_update_refreshes_updated_at(self) -> None:
+        self.run_import(
+            IMPORT_HEADER + csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30")
+        )
+        # .update() bypasses auto_now: the row now looks last touched yesterday.
+        stale = timezone.now() - timedelta(days=1)
+        Event.objects.filter(reference_period=date(2026, 10, 1)).update(updated_at=stale)
+        self.run_import(
+            IMPORT_HEADER
+            + csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30", actual="4.9")
+        )
+        event = Event.objects.get(reference_period=date(2026, 10, 1))
+        self.assertEqual(event.actual, Decimal("4.9"))
+        self.assertGreater(event.updated_at, stale)
+
     def test_loads_several_files_in_one_run(self) -> None:
         out = self.run_import(
             IMPORT_HEADER + csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30"),
@@ -396,13 +411,46 @@ class ImportEventsCommandTests(TestCase):
     def test_duplicate_key_within_a_file_is_rejected(self) -> None:
         row = csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30")
         message = self.assert_rejected(IMPORT_HEADER + row + row)
-        self.assertIn("batch-1.csv:3: duplicate of line 2", message)
+        self.assertRegex(message, r"batch-1\.csv:3: duplicate of .*?batch-1\.csv:2 ")
+
+    def test_duplicate_key_across_files_names_both_files(self) -> None:
+        row = csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30")
+        other = csv_row("Gross Domestic Product (QoQ)", "2026-07-01", "2026-12-02 11:30")
+        message = self.assert_rejected(IMPORT_HEADER + row, IMPORT_HEADER + other + row)
+        self.assertRegex(message, r"batch-2\.csv:3: duplicate of .*?batch-1\.csv:2 ")
 
     def test_header_must_match_the_expected_columns(self) -> None:
         message = self.assert_rejected("indicator,reference_period,release_at,conensus\n")
         self.assertIn("unexpected column(s): conensus", message)
         message = self.assert_rejected("indicator,reference_period\n")
         self.assertIn("missing column(s): release_at", message)
+
+    def test_padded_header_names_still_load_values(self) -> None:
+        # Spreadsheet exports sometimes pad header names with spaces.
+        header = (
+            "indicator ,reference_period ,release_at ,actual ,"
+            "previous ,consensus ,source_url ,notes \n"
+        )
+        self.run_import(
+            header
+            + csv_row(
+                "Unemployment Rate",
+                "2026-10-01",
+                "2026-11-19 11:30",
+                "4.9",
+                "4.7",
+                "4.5",
+                "https://example.org/lf",
+                "padded header",
+            )
+        )
+        event = Event.objects.get(reference_period=date(2026, 10, 1))
+        self.assertEqual(
+            (event.actual, event.previous, event.consensus),
+            (Decimal("4.9"), Decimal("4.7"), Decimal("4.5")),
+        )
+        self.assertEqual(event.source_url, "https://example.org/lf")
+        self.assertEqual(event.notes, "padded header")
 
     def test_extra_cells_are_rejected(self) -> None:
         row = csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30")
