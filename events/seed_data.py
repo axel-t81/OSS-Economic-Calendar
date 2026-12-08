@@ -7,13 +7,33 @@ indicators can be compared across countries once non-AU calendars exist.
 Fields: name, standard_name, frequency, measure, unit, source, source_release,
 notes (optional). `is_active` is deliberately absent — reseeding must never
 reactivate an indicator the maintainer has retired.
+
+RENAMED and RETIRED keep the catalogue reproducible on a database that already
+holds rows: RENAMED moves an existing row to a corrected name, and RETIRED
+deactivates rows that have been dropped from the catalogue.
 """
 
 ABSLF = "Labour Force, Australia"
-CPI = "Monthly Consumer Price Index Indicator"
+CPI = "Consumer Price Index, Australia"
+TRADE = "International Trade in Goods"
+LENDING = "Lending indicators"
+AII = "Australian Industry Index"
+RBA_ICP = "RBA Index of Commodity Prices"
+RBA_DECISION = "Statement by the Monetary Policy Board: Monetary Policy Decision"
+NAB_SURVEY = "NAB Monthly Business Survey"
+JOB_ADS = "ANZ-Indeed Australian Job Ads"
+SENTIMENT = "Westpac-Melbourne Institute Survey of Consumer Sentiment"
 UNDERLYING_CPI_NOTE = (
     "Underlying inflation measure published within the ABS monthly CPI release; "
     "formerly RBA-calculated (quarterly)."
+)
+QUARTERLY_CPI_NOTE = (
+    "Quarterly figure, published inside the monthly CPI release when the March, "
+    "June, September and December months are released."
+)
+TRADE_NOTE = (
+    "Goods only: the ABS stopped publishing services trade monthly after the "
+    "September 2023 reference month."
 )
 
 
@@ -41,8 +61,11 @@ def _indicator(
 
 MONTHLY = "monthly"
 QUARTERLY = "quarterly"
+IRREGULAR = "irregular"
 ABS = "abs"
 RBA = "rba"
+NAB = "nab"
+ANZ = "anz"
 PCT = "%"
 
 INDICATORS: list[dict] = [
@@ -68,7 +91,7 @@ INDICATORS: list[dict] = [
     ),
     _indicator("Unemployment Rate", "Unemployment Rate", MONTHLY, "level", PCT, ABS, ABSLF),
     _indicator("Participation Rate", "Participation Rate", MONTHLY, "level", PCT, ABS, ABSLF),
-    # --- ABS Monthly CPI (monthly) ---
+    # --- ABS CPI (monthly; a complete monthly CPI since November 2025) ---
     _indicator("Consumer Price Index (MoM)", "CPI (MoM)", MONTHLY, "mom", PCT, ABS, CPI),
     _indicator("Consumer Price Index (YoY)", "CPI (YoY)", MONTHLY, "yoy", PCT, ABS, CPI),
     _indicator("Consumer Price Index (Index)", "CPI (Index)", MONTHLY, "level", "index", ABS, CPI),
@@ -92,25 +115,36 @@ INDICATORS: list[dict] = [
         CPI,
         UNDERLYING_CPI_NOTE,
     ),
+    # --- ABS CPI (quarterly figures, published within the monthly release) ---
     _indicator(
-        "Weighted Median CPI (MoM)",
-        "CPI Weighted Median (MoM)",
-        MONTHLY,
-        "mom",
+        "Consumer Price Index (QoQ)",
+        "CPI (QoQ)",
+        QUARTERLY,
+        "qoq",
         PCT,
         ABS,
         CPI,
-        UNDERLYING_CPI_NOTE,
+        QUARTERLY_CPI_NOTE,
     ),
     _indicator(
-        "Weighted Median CPI (YoY)",
-        "CPI Weighted Median (YoY)",
-        MONTHLY,
+        "Consumer Price Index (YoY, Quarterly)",
+        "CPI (YoY, Quarterly)",
+        QUARTERLY,
         "yoy",
         PCT,
         ABS,
         CPI,
-        UNDERLYING_CPI_NOTE,
+        QUARTERLY_CPI_NOTE,
+    ),
+    _indicator(
+        "Trimmed Mean CPI (YoY, Quarterly)",
+        "CPI Trimmed Mean (YoY, Quarterly)",
+        QUARTERLY,
+        "yoy",
+        PCT,
+        ABS,
+        CPI,
+        QUARTERLY_CPI_NOTE,
     ),
     # --- ABS Wage Price Index (quarterly) ---
     _indicator(
@@ -187,6 +221,17 @@ INDICATORS: list[dict] = [
         PCT,
         ABS,
         "Business Indicators, Australia",
+    ),
+    # --- ABS Lending indicators (quarterly) ---
+    _indicator(
+        "New Owner-Occupier Loan Commitments (QoQ)",
+        "Home Loans (QoQ)",
+        QUARTERLY,
+        "qoq",
+        PCT,
+        ABS,
+        LENDING,
+        "Number of commitments for dwellings, seasonally adjusted.",
     ),
     # --- ABS Balance of Payments (quarterly) ---
     _indicator(
@@ -300,33 +345,15 @@ INDICATORS: list[dict] = [
         ABS,
         "Monthly Household Spending Indicator",
     ),
-    # --- ABS International Trade (monthly) ---
+    # --- ABS International Trade in Goods (monthly; goods only) ---
     _indicator(
-        "Balance on Goods and Services",
-        "Trade Balance",
-        MONTHLY,
-        "level",
-        "AUD m",
-        ABS,
-        "International Trade: Goods and Services",
+        "Balance on Goods", "Trade Balance", MONTHLY, "level", "AUD m", ABS, TRADE, TRADE_NOTE
     ),
     _indicator(
-        "Exports of Goods and Services (MoM)",
-        "Exports (MoM)",
-        MONTHLY,
-        "mom",
-        PCT,
-        ABS,
-        "International Trade: Goods and Services",
+        "Exports of Goods (MoM)", "Exports (MoM)", MONTHLY, "mom", PCT, ABS, TRADE, TRADE_NOTE
     ),
     _indicator(
-        "Imports of Goods and Services (MoM)",
-        "Imports (MoM)",
-        MONTHLY,
-        "mom",
-        PCT,
-        ABS,
-        "International Trade: Goods and Services",
+        "Imports of Goods (MoM)", "Imports (MoM)", MONTHLY, "mom", PCT, ABS, TRADE, TRADE_NOTE
     ),
     # --- RBA (monthly) ---
     _indicator(
@@ -357,13 +384,67 @@ INDICATORS: list[dict] = [
         "RBA Credit and Money statistics",
     ),
     _indicator(
-        "Commodity Price Index (YoY)",
+        "Index of Commodity Prices (YoY, SDR)",
         "Commodity Price Index (YoY)",
         MONTHLY,
         "yoy",
         PCT,
         RBA,
-        "RBA Commodity Price Index",
+        RBA_ICP,
+        "Year-percentage change in SDR terms, the RBA's headline basis. The release "
+        "also publishes an Australian dollar basis.",
+    ),
+    # --- RBA (eight scheduled Board meetings a year) ---
+    _indicator(
+        "Cash Rate Target",
+        "Policy Rate",
+        IRREGULAR,
+        "level",
+        PCT,
+        RBA,
+        RBA_DECISION,
+        "Set at the Board's decision, released after each of its eight scheduled meetings a year.",
+    ),
+    # --- Westpac-Melbourne Institute (monthly) ---
+    _indicator(
+        "Westpac-Melbourne Institute Consumer Sentiment Index",
+        "Consumer Sentiment",
+        MONTHLY,
+        "level",
+        "index",
+        "westpac_mi",
+        SENTIMENT,
+    ),
+    # --- NAB (monthly) ---
+    _indicator(
+        "NAB Business Conditions",
+        "Business Conditions",
+        MONTHLY,
+        "level",
+        "index",
+        NAB,
+        NAB_SURVEY,
+        "Reported in index points.",
+    ),
+    _indicator(
+        "NAB Business Confidence",
+        "Business Confidence",
+        MONTHLY,
+        "level",
+        "index",
+        NAB,
+        NAB_SURVEY,
+        "Reported in index points.",
+    ),
+    # --- ANZ (monthly) ---
+    _indicator(
+        "ANZ-Indeed Australian Job Ads (MoM)",
+        "Job Advertisements (MoM)",
+        MONTHLY,
+        "mom",
+        PCT,
+        ANZ,
+        JOB_ADS,
     ),
     # --- S&P Global PMIs (monthly) ---
     _indicator(
@@ -422,22 +503,15 @@ INDICATORS: list[dict] = [
     ),
     # --- Ai Group (monthly) ---
     _indicator(
-        "Australian Performance of Manufacturing Index",
-        "Manufacturing PMI",
-        MONTHLY,
-        "level",
-        "index",
-        "ai_group",
-        "Ai Group Australian Industry Index reports",
-    ),
-    _indicator(
         "Australian Performance of Construction Index",
         "Construction PMI",
         MONTHLY,
         "level",
         "index",
         "ai_group",
-        "Ai Group Australian Industry Index reports",
+        AII,
+        "Construction sub-index (Australian PCI), reported within the monthly "
+        "Australian Industry Index.",
     ),
     _indicator(
         "Australian Industry Index",
@@ -446,7 +520,8 @@ INDICATORS: list[dict] = [
         "level",
         "index",
         "ai_group",
-        "Ai Group Australian Industry Index reports",
+        AII,
+        "Points around zero: positive is expansion, negative is contraction.",
     ),
     # --- Other monthly ---
     _indicator(
@@ -477,3 +552,20 @@ INDICATORS: list[dict] = [
         "Cotality Home Value Index",
     ),
 ]
+
+# Corrected names for rows that already exist under an old name, keyed by the
+# old name. The row keeps its slug and its events.
+RENAMED: dict[str, str] = {
+    "Balance on Goods and Services": "Balance on Goods",
+    "Exports of Goods and Services (MoM)": "Exports of Goods (MoM)",
+    "Imports of Goods and Services (MoM)": "Imports of Goods (MoM)",
+    "Commodity Price Index (YoY)": "Index of Commodity Prices (YoY, SDR)",
+}
+
+# Dropped from the catalogue. Existing rows are deactivated, never deleted, so
+# their event history is kept.
+RETIRED: tuple[str, ...] = (
+    "Weighted Median CPI (MoM)",
+    "Weighted Median CPI (YoY)",
+    "Australian Performance of Manufacturing Index",
+)

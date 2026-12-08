@@ -147,17 +147,72 @@ class EventTests(TestCase):
 class SeedIndicatorsCommandTests(TestCase):
     def test_seed_is_idempotent_and_loads_catalogue(self) -> None:
         management.call_command("seed_indicators")
-        self.assertEqual(Indicator.objects.count(), 51)
+        self.assertEqual(Indicator.objects.count(), 57)
+        self.assertEqual(Indicator.objects.filter(is_active=True).count(), 57)
         management.call_command("seed_indicators")
-        self.assertEqual(Indicator.objects.count(), 51)
+        self.assertEqual(Indicator.objects.count(), 57)
 
     def test_seed_source_faithful_names(self) -> None:
         management.call_command("seed_indicators")
         cpi = Indicator.objects.get(name="Consumer Price Index (YoY)")
         self.assertEqual(cpi.source, Indicator.Source.ABS)
         self.assertEqual(cpi.standard_name, "CPI (YoY)")
-        self.assertTrue(Indicator.objects.filter(name="Balance on Goods and Services").exists())
+        self.assertEqual(cpi.source_release, "Consumer Price Index, Australia")
+        self.assertTrue(Indicator.objects.filter(name="Balance on Goods").exists())
         self.assertTrue(Indicator.objects.filter(name="Cotality Home Value Index (MoM)").exists())
+
+    def test_core_releases_are_in_the_catalogue(self) -> None:
+        management.call_command("seed_indicators")
+        cash_rate = Indicator.objects.get(name="Cash Rate Target")
+        self.assertEqual(cash_rate.frequency, Indicator.Frequency.IRREGULAR)
+        self.assertEqual(cash_rate.source, Indicator.Source.RBA)
+        job_ads = Indicator.objects.get(name="ANZ-Indeed Australian Job Ads (MoM)")
+        self.assertEqual(job_ads.source, Indicator.Source.ANZ)
+        nab = Indicator.objects.get(name="NAB Business Conditions")
+        self.assertEqual(nab.source, Indicator.Source.NAB)
+        home_loans = Indicator.objects.get(name="New Owner-Occupier Loan Commitments (QoQ)")
+        self.assertEqual(home_loans.frequency, Indicator.Frequency.QUARTERLY)
+        quarterly_cpi = Indicator.objects.get(name="Consumer Price Index (QoQ)")
+        self.assertEqual(quarterly_cpi.frequency, Indicator.Frequency.QUARTERLY)
+
+    def test_retired_indicators_are_deactivated_not_deleted(self) -> None:
+        # A row that predates the retirement is switched off, not removed.
+        retired = Indicator.objects.create(
+            name="Weighted Median CPI (YoY)",
+            frequency=Indicator.Frequency.MONTHLY,
+            measure=Indicator.Measure.YOY,
+            unit="%",
+            source=Indicator.Source.ABS,
+            source_release="Consumer Price Index, Australia",
+        )
+        management.call_command("seed_indicators")
+        retired.refresh_from_db()
+        self.assertFalse(retired.is_active)
+        self.assertEqual(Indicator.objects.count(), 58)
+        self.assertEqual(Indicator.objects.filter(is_active=True).count(), 57)
+
+    def test_renamed_indicators_keep_their_row_and_events(self) -> None:
+        old = Indicator.objects.create(
+            name="Balance on Goods and Services",
+            frequency=Indicator.Frequency.MONTHLY,
+            measure=Indicator.Measure.LEVEL,
+            unit="AUD m",
+            source=Indicator.Source.ABS,
+            source_release="International Trade: Goods and Services",
+        )
+        Event.objects.create(
+            indicator=old,
+            reference_period=date(2026, 9, 1),
+            release_at=sydney_datetime(2026, 11, 5, 11, 30),
+        )
+        slug = old.slug
+        management.call_command("seed_indicators")
+        old.refresh_from_db()
+        self.assertEqual(old.name, "Balance on Goods")
+        self.assertEqual(old.slug, slug)
+        self.assertEqual(old.source_release, "International Trade in Goods")
+        self.assertEqual(old.events.count(), 1)
+        self.assertEqual(Indicator.objects.count(), 57)
 
     def test_reseed_does_not_reactivate_retired(self) -> None:
         management.call_command("seed_indicators")

@@ -42,6 +42,25 @@ uv run python manage.py test
 uv run ruff check . && uv run ruff format --check .
 ```
 
+## The indicator catalogue
+
+The catalogue lives in `events/seed_data.py` and is loaded with:
+
+```bash
+uv run python manage.py seed_indicators
+```
+
+Safe to run repeatedly: it creates missing indicators and refreshes the metadata
+of existing ones. Names are the publisher's own terminology, not calendar
+shorthand, and each definition should be checked against the publisher's page
+before it is committed.
+
+- **Add an indicator:** append it to `INDICATORS`.
+- **Rename one:** change the name in `INDICATORS` and add `old name → new name`
+  to `RENAMED`. The row keeps its slug and its events.
+- **Retire one:** remove it from `INDICATORS` and add its name to `RETIRED`.
+  The row is deactivated rather than deleted, so its event history is kept.
+
 ## Adding events
 
 Events are loaded from CSV batch files rather than entered one at a time. Each
