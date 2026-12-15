@@ -12,10 +12,22 @@ from django.contrib.auth import get_user_model
 from django.core import management
 from django.core.management.base import CommandError
 from django.db import IntegrityError
+from django.db.models import ProtectedError
 from django.test import TestCase
 from django.utils import timezone
 
-from .models import Event, Indicator
+from . import services
+from .models import CollectionState, Event, FetchAttempt, Indicator, ResultRevision
+from .services import (
+    CollectionError,
+    FieldChange,
+    PublisherResult,
+    describe_changes,
+    parse_decimal,
+    record_failure,
+    record_results,
+    upsert_event,
+)
 from .templatetags.event_tags import fmt_value
 
 SYDNEY = ZoneInfo("Australia/Sydney")
@@ -450,6 +462,16 @@ class ImportEventsCommandTests(TestCase):
         self.assertIn("batch-1.csv:3: release_at must be", message)
         self.assertIn("batch-1.csv:4: actual must be a number", message)
 
+    def test_non_finite_numbers_are_rejected(self) -> None:
+        # Decimal() happily parses these, so they need ruling out explicitly.
+        message = self.assert_rejected(
+            IMPORT_HEADER
+            + csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30", actual="NaN")
+            + csv_row("Unemployment Rate", "2026-11-01", "2026-12-17 11:30", previous="Infinity")
+        )
+        self.assertIn("batch-1.csv:2: actual must be a finite number", message)
+        self.assertIn("batch-1.csv:3: previous must be a finite number", message)
+
     def test_quarterly_reference_period_must_start_a_quarter(self) -> None:
         message = self.assert_rejected(
             IMPORT_HEADER
@@ -517,6 +539,704 @@ class ImportEventsCommandTests(TestCase):
             with self.assertRaises(CommandError) as caught:
                 management.call_command("import_events", Path(tmp) / "nope.csv", stdout=StringIO())
         self.assertIn("nope.csv", str(caught.exception))
+
+
+# --- Result collection: the shared write path and its audit models (CAL-18) ----
+
+RELEASE_URL = "https://www.abs.gov.au/statistics/labour/labour-force-australia/oct-2026"
+PARSER = "abs_labour_force_html/1"
+OCTOBER = date(2026, 10, 1)
+# 11:32 in Sydney on the morning after the clocks changed: two minutes after release.
+NOW = datetime(2026, 11, 19, 0, 32, tzinfo=UTC)
+RETRIEVED = sydney_datetime(2026, 11, 19, 11, 31)
+
+
+def make_indicator(name: str, **overrides) -> Indicator:
+    return Indicator.objects.create(
+        name=name,
+        frequency=Indicator.Frequency.MONTHLY,
+        measure=Indicator.Measure.LEVEL,
+        unit="%",
+        source=Indicator.Source.ABS,
+        source_release="Test Release",
+        **overrides,
+    )
+
+
+def collect(results, **options) -> services.CollectionReport:
+    """record_results with the standard release evidence."""
+    return record_results(
+        results,
+        source_url=RELEASE_URL,
+        retrieved_at=RETRIEVED,
+        parser_version=PARSER,
+        **options,
+    )
+
+
+def clock() -> mock._patch:
+    """Freeze the services' clock at NOW."""
+    return mock.patch("events.services.timezone.now", return_value=NOW)
+
+
+class CollectionTestCase(TestCase):
+    """Two indicators from one publisher release (Labour Force), not yet collected."""
+
+    @classmethod
+    def setUpTestData(cls) -> None:
+        cls.unemployment = make_indicator("Unemployment Rate")
+        cls.participation = make_indicator("Participation Rate")
+
+    @staticmethod
+    def schedule(indicator: Indicator, reference_period: date = OCTOBER, **values) -> Event:
+        """A scheduled event with its forecast entered, as the CSV batches create them."""
+        return Event.objects.create(
+            indicator=indicator,
+            reference_period=reference_period,
+            release_at=sydney_datetime(2026, 11, 19, 11, 30),
+            **values,
+        )
+
+    def collect_one(self) -> FetchAttempt:
+        """Record the unemployment rate from the release; returns its attempt."""
+        collect([PublisherResult(self.unemployment, OCTOBER, actual=Decimal("4.9"))])
+        return FetchAttempt.objects.get()
+
+    def labour_force(self) -> list[PublisherResult]:
+        """The October Labour Force release: both indicators, one page."""
+        return [
+            PublisherResult(
+                self.unemployment,
+                OCTOBER,
+                actual=Decimal("4.9"),
+                previous=Decimal("4.7"),
+                evidence="table 1, row 'Unemployment rate'",
+            ),
+            PublisherResult(
+                "Participation Rate",
+                OCTOBER,
+                actual=Decimal("64.5"),
+                previous=Decimal("64.2"),
+                evidence="table 1, row 'Participation rate'",
+            ),
+        ]
+
+
+class ParseDecimalTests(TestCase):
+    """The finite-number rule the CSV importer and the collector share."""
+
+    def test_blank_means_not_supplied(self) -> None:
+        self.assertEqual(parse_decimal("actual", ""), (None, None))
+        self.assertEqual(parse_decimal("actual", None), (None, None))
+
+    def test_numbers_are_read_at_face_value(self) -> None:
+        self.assertEqual(parse_decimal("actual", "4.9"), (Decimal("4.9"), None))
+        self.assertEqual(parse_decimal("actual", 4.9), (Decimal("4.9"), None))
+        self.assertEqual(parse_decimal("actual", 0), (Decimal("0"), None))
+
+    def test_non_numbers_are_refused(self) -> None:
+        self.assertEqual(parse_decimal("actual", "4.9%"), (None, "actual must be a number"))
+
+    def test_non_finite_values_are_refused(self) -> None:
+        for value in ("NaN", "Infinity", "-inf", Decimal("sNaN")):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    parse_decimal("actual", value), (None, "actual must be a finite number")
+                )
+
+
+class UpsertEventTests(CollectionTestCase):
+    """upsert_event: the write path the importer and the collector share."""
+
+    def test_create_sets_every_supplied_field(self) -> None:
+        release_at = sydney_datetime(2026, 11, 19, 11, 30)
+        change = upsert_event(
+            self.unemployment,
+            OCTOBER,
+            {"release_at": release_at, "previous": Decimal("4.7"), "consensus": Decimal("4.5")},
+        )
+        self.assertTrue(change.created)
+        self.assertEqual(change.outcome, "created")
+        self.assertEqual(
+            change.changes,
+            (
+                FieldChange("release_at", None, release_at),
+                FieldChange("previous", None, Decimal("4.7")),
+                FieldChange("consensus", None, Decimal("4.5")),
+            ),
+        )
+        self.assertEqual(change.label, "Unemployment Rate · OCT 2026")
+        event = Event.objects.get(indicator=self.unemployment, reference_period=OCTOBER)
+        self.assertEqual(change.event, event)
+        self.assertIsNone(event.actual)
+        self.assertEqual((event.previous, event.consensus), (Decimal("4.7"), Decimal("4.5")))
+
+    def test_update_reports_field_level_old_and_new(self) -> None:
+        event = self.schedule(self.unemployment, consensus=Decimal("4.5"), previous=Decimal("4.7"))
+        change = upsert_event(
+            self.unemployment, OCTOBER, {"actual": Decimal("4.9"), "previous": Decimal("4.7")}
+        )
+        self.assertFalse(change.created)
+        self.assertEqual(change.outcome, "updated")
+        # previous was already 4.7, so it is not part of the change.
+        self.assertEqual(change.changes, (FieldChange("actual", None, Decimal("4.9")),))
+        self.assertEqual(describe_changes(change.changes), "actual: — → 4.9")
+        event.refresh_from_db()
+        self.assertEqual(event.actual, Decimal("4.9"))
+
+    def test_unchanged_when_values_only_differ_in_representation(self) -> None:
+        release_at = sydney_datetime(2026, 11, 19, 11, 30)
+        event = self.schedule(self.unemployment)
+        # What SQLite hands back: UTC, and three decimal places.
+        Event.objects.filter(pk=event.pk).update(
+            actual=Decimal("4.700"), release_at=release_at.astimezone(UTC)
+        )
+        change = upsert_event(
+            self.unemployment, OCTOBER, {"release_at": release_at, "actual": Decimal("4.7")}
+        )
+        self.assertEqual(change.outcome, "unchanged")
+        self.assertEqual(change.changes, ())
+
+    def test_unchanged_leaves_updated_at_alone(self) -> None:
+        event = self.schedule(self.unemployment, actual=Decimal("4.9"))
+        stale = timezone.now() - timedelta(days=1)
+        Event.objects.filter(pk=event.pk).update(updated_at=stale)
+        upsert_event(self.unemployment, OCTOBER, {"actual": Decimal("4.9")})
+        self.assertEqual(Event.objects.get(pk=event.pk).updated_at, stale)
+
+    def test_blank_values_never_clear_stored_values(self) -> None:
+        event = self.schedule(
+            self.unemployment,
+            actual=Decimal("4.9"),
+            previous=Decimal("4.7"),
+            consensus=Decimal("4.5"),
+        )
+        change = upsert_event(
+            self.unemployment,
+            OCTOBER,
+            {"actual": None, "previous": "", "consensus": Decimal("4.4")},
+        )
+        self.assertEqual(
+            change.changes, (FieldChange("consensus", Decimal("4.5"), Decimal("4.4")),)
+        )
+        event.refresh_from_db()
+        self.assertEqual((event.actual, event.previous), (Decimal("4.9"), Decimal("4.7")))
+
+    def test_zero_is_a_value_not_a_blank(self) -> None:
+        self.schedule(self.unemployment)
+        upsert_event(self.unemployment, OCTOBER, {"actual": Decimal("0")})
+        self.assertEqual(Event.objects.get().actual, Decimal("0"))
+
+    def test_identity_and_bookkeeping_fields_are_not_writable(self) -> None:
+        for field in ("indicator", "reference_period", "id", "created_at", "updated_at"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                upsert_event(self.unemployment, OCTOBER, {field: "x"})
+        self.assertEqual(Event.objects.count(), 0)
+
+    def test_dry_run_reports_an_update_without_writing(self) -> None:
+        event = self.schedule(self.unemployment)
+        preview = upsert_event(self.unemployment, OCTOBER, {"actual": Decimal("4.9")}, write=False)
+        self.assertEqual(preview.outcome, "updated")
+        self.assertEqual(preview.changes, (FieldChange("actual", None, Decimal("4.9")),))
+        self.assertIsNone(Event.objects.get(pk=event.pk).actual)
+
+    def test_dry_run_previews_a_create_without_writing(self) -> None:
+        preview = upsert_event(
+            self.unemployment, date(2026, 11, 1), {"actual": Decimal("4.9")}, write=False
+        )
+        self.assertEqual(preview.outcome, "created")
+        self.assertIsNone(preview.event.pk)
+        self.assertEqual(preview.event.actual, Decimal("4.9"))
+        self.assertEqual(preview.label, "Unemployment Rate · NOV 2026")
+        self.assertEqual(Event.objects.count(), 0)
+
+
+class RecordResultsTests(CollectionTestCase):
+    """record_results: one publisher release, written whole or not at all."""
+
+    @classmethod
+    def setUpTestData(cls) -> None:
+        super().setUpTestData()
+        cls.unemployment_event = cls.schedule(cls.unemployment, consensus=Decimal("4.5"))
+        cls.participation_event = cls.schedule(cls.participation, consensus=Decimal("64.2"))
+
+    def assert_nothing_collected(self) -> None:
+        """No value, attempt, revision or state that could pass for a success."""
+        for event in (self.unemployment_event, self.participation_event):
+            event.refresh_from_db()
+            self.assertIsNone(event.actual)
+            self.assertIsNone(event.previous)
+            self.assertEqual(event.source_url, "")
+        self.assertEqual(FetchAttempt.objects.count(), 0)
+        self.assertEqual(ResultRevision.objects.count(), 0)
+        self.assertEqual(CollectionState.objects.count(), 0)
+
+    def test_writes_figures_and_source_but_nothing_else(self) -> None:
+        before = Event.objects.get(pk=self.unemployment_event.pk)
+        report = collect(
+            [
+                PublisherResult(
+                    self.unemployment, OCTOBER, actual=Decimal("4.9"), previous=Decimal("4.7")
+                )
+            ]
+        )
+        after = Event.objects.get(pk=self.unemployment_event.pk)
+        self.assertEqual(
+            (after.actual, after.previous, after.source_url),
+            (Decimal("4.9"), Decimal("4.7"), RELEASE_URL),
+        )
+        # The forecast, the schedule, the notes and the identity are exactly as they were.
+        for field in ("consensus", "release_at", "reference_period", "indicator", "notes"):
+            self.assertEqual(getattr(after, field), getattr(before, field), field)
+        self.assertGreater(after.updated_at, before.updated_at)
+        (change,) = report.changes
+        self.assertEqual(change.outcome, "updated")
+        self.assertEqual(
+            [changed.field for changed in change.changes], ["actual", "previous", "source_url"]
+        )
+
+    def test_one_release_updates_every_indicator(self) -> None:
+        with clock():
+            report = collect(self.labour_force())
+        self.assertEqual([change.outcome for change in report.changes], ["updated", "updated"])
+        self.assertEqual(
+            [change.label for change in report.changes],
+            ["Unemployment Rate · OCT 2026", "Participation Rate · OCT 2026"],
+        )
+        for event, actual in ((self.unemployment_event, "4.9"), (self.participation_event, "64.5")):
+            event.refresh_from_db()  # the service saved its own copy of the row
+            self.assertEqual(event.actual, Decimal(actual))
+        self.assertEqual(len(report.attempts), 2)
+        self.assertEqual(len({attempt.attempted_at for attempt in report.attempts}), 1)
+
+    def test_every_value_change_is_a_revision_with_its_evidence(self) -> None:
+        collect(
+            [
+                PublisherResult(
+                    self.unemployment,
+                    OCTOBER,
+                    actual=Decimal("4.9"),
+                    previous=Decimal("4.7"),
+                    evidence="table 1",
+                )
+            ]
+        )
+        # The publisher later revises the previous period.
+        collect(
+            [
+                PublisherResult(
+                    self.unemployment, OCTOBER, actual=Decimal("4.9"), previous=Decimal("4.8")
+                )
+            ]
+        )
+
+        event = Event.objects.get(pk=self.unemployment_event.pk)
+        # Newest first: the revision, then the first values recorded from blank.
+        self.assertEqual(
+            [(r.field, r.old_value, r.new_value) for r in event.revisions.all()],
+            [
+                ("previous", Decimal("4.7"), Decimal("4.8")),
+                ("actual", None, Decimal("4.9")),
+                ("previous", None, Decimal("4.7")),
+            ],
+        )
+        for revision in event.revisions.all():
+            with self.subTest(field=revision.field, old=revision.old_value):
+                self.assertEqual(revision.event, event)
+                self.assertEqual(revision.attempt.event, event)
+                self.assertEqual(revision.attempt.outcome, FetchAttempt.Outcome.SUCCEEDED)
+                self.assertEqual(revision.attempt.source_url, RELEASE_URL)
+                self.assertIsNotNone(revision.attempt.retrieved_at)
+                self.assertEqual(revision.attempt.parser_version, PARSER)
+
+    def test_attempt_keeps_the_parser_notes(self) -> None:
+        collect(
+            [
+                PublisherResult(
+                    self.unemployment, OCTOBER, actual=Decimal("4.9"), evidence="table 1"
+                )
+            ],
+            notes="Key statistics, seasonally adjusted",
+        )
+        attempt = FetchAttempt.objects.get()
+        self.assertEqual(
+            (attempt.outcome, attempt.source_url, attempt.retrieved_at, attempt.parser_version),
+            (FetchAttempt.Outcome.SUCCEEDED, RELEASE_URL, RETRIEVED, PARSER),
+        )
+        self.assertEqual(attempt.notes, "Key statistics, seasonally adjusted\ntable 1")
+        self.assertEqual(attempt.error, "")
+
+    def test_unchanged_values_are_not_rewritten_but_the_check_is_on_record(self) -> None:
+        collect(self.labour_force())
+        stale = timezone.now() - timedelta(days=1)
+        Event.objects.filter(pk=self.unemployment_event.pk).update(updated_at=stale)
+        report = collect(self.labour_force())
+        self.assertEqual([change.outcome for change in report.changes], ["unchanged", "unchanged"])
+        self.assertEqual(Event.objects.get(pk=self.unemployment_event.pk).updated_at, stale)
+        self.assertEqual(ResultRevision.objects.count(), 4)  # only the first pass changed values
+        self.assertEqual(FetchAttempt.objects.count(), 4)  # both passes were recorded
+
+    def test_changing_only_the_source_page_is_not_a_revision(self) -> None:
+        collect([PublisherResult(self.unemployment, OCTOBER, actual=Decimal("4.9"))])
+        other_page = "https://example.org/labour-force-oct-2026"
+        report = record_results(
+            [PublisherResult(self.unemployment, OCTOBER, actual=Decimal("4.9"))],
+            source_url=other_page,
+            retrieved_at=RETRIEVED,
+            parser_version=PARSER,
+        )
+        self.assertEqual(report.changes[0].outcome, "updated")
+        self.assertEqual([changed.field for changed in report.changes[0].changes], ["source_url"])
+        self.assertEqual(ResultRevision.objects.count(), 1)
+
+    def test_numbers_may_arrive_as_text_or_floats(self) -> None:
+        collect([PublisherResult(self.unemployment, OCTOBER, actual="4.9", previous=4.7)])
+        event = Event.objects.get(pk=self.unemployment_event.pk)
+        self.assertEqual((event.actual, event.previous), (Decimal("4.9"), Decimal("4.7")))
+
+    def test_success_resets_the_collection_state(self) -> None:
+        with clock():
+            collect(self.labour_force())
+        state = self.unemployment_event.collection_state
+        self.assertEqual(
+            (state.status, state.attempt_count, state.next_attempt_at, state.last_error),
+            (CollectionState.Status.COLLECTED, 0, None, ""),
+        )
+        self.assertEqual((state.last_attempt_at, state.last_success_at), (NOW, NOW))
+        self.assertEqual(
+            (state.retrieved_at, state.source_url, state.parser_version),
+            (RETRIEVED, RELEASE_URL, PARSER),
+        )
+
+    def test_one_unplaceable_row_rejects_the_whole_release(self) -> None:
+        # Nothing is scheduled for September: the page was read against the wrong column.
+        wrong_period = PublisherResult(self.unemployment, date(2026, 9, 1), actual=Decimal("4.8"))
+        with self.assertRaises(CollectionError) as caught:
+            collect([*self.labour_force(), wrong_period])
+        self.assertEqual(
+            caught.exception.problems,
+            [
+                "Unemployment Rate · SEP 2026: no scheduled event for this indicator "
+                "and reference period"
+            ],
+        )
+        self.assertIn("Nothing was recorded", str(caught.exception))
+        self.assert_nothing_collected()
+
+    def test_every_problem_is_reported_at_once(self) -> None:
+        retired = make_indicator("Old Series", is_active=False)
+        results = [
+            PublisherResult("Not An Indicator", OCTOBER, actual=Decimal("1")),
+            PublisherResult(retired, OCTOBER, actual=Decimal("1")),
+            PublisherResult(self.unemployment, OCTOBER, actual=Decimal("NaN")),
+            PublisherResult(self.unemployment, OCTOBER, previous=Decimal("Infinity")),
+            PublisherResult(self.participation, OCTOBER),
+        ]
+        with self.assertRaises(CollectionError) as caught:
+            record_results(
+                results,
+                source_url="",
+                retrieved_at=datetime(2026, 11, 19, 11, 31),
+                parser_version=" ",
+            )
+        self.assertEqual(
+            caught.exception.problems,
+            [
+                "source_url is required: every automated value needs a publisher page",
+                "parser_version is required",
+                "retrieved_at must be a timezone-aware datetime",
+                "result 1: unknown indicator 'Not An Indicator'",
+                "Old Series · OCT 2026: 'Old Series' is inactive — the collector does not "
+                "write to retired indicators",
+                "Unemployment Rate · OCT 2026: actual must be a finite number",
+                "Unemployment Rate · OCT 2026: previous must be a finite number",
+                "Unemployment Rate · OCT 2026: duplicate of result 3 "
+                "(same indicator and reference period)",
+                "Participation Rate · OCT 2026: no actual or previous value to record",
+            ],
+        )
+        self.assert_nothing_collected()
+
+    def test_a_page_that_is_not_a_web_url_is_refused(self) -> None:
+        for source_url in ("ftp://abs.gov.au/release", "not a url"):
+            with self.subTest(source_url=source_url), self.assertRaises(CollectionError) as caught:
+                record_results(
+                    self.labour_force(),
+                    source_url=source_url,
+                    retrieved_at=RETRIEVED,
+                    parser_version=PARSER,
+                )
+            self.assertEqual(caught.exception.problems, ["source_url must be a valid http(s) URL"])
+        self.assert_nothing_collected()
+
+    def test_an_empty_release_is_refused(self) -> None:
+        with self.assertRaises(CollectionError) as caught:
+            collect([])
+        self.assertEqual(caught.exception.problems, ["no results to record"])
+
+    def test_a_reference_period_that_is_not_a_date_is_refused(self) -> None:
+        # A string would crash later; a datetime would be quietly cut down to a date.
+        for period in ("2026-10-01", datetime(2026, 10, 1, 11, 30)):
+            with self.subTest(period=period), self.assertRaises(CollectionError) as caught:
+                collect([PublisherResult(self.unemployment, period, actual=Decimal("4.9"))])
+            self.assertEqual(
+                caught.exception.problems, ["result 1: reference_period must be a date"]
+            )
+        self.assert_nothing_collected()
+
+    def test_an_error_while_writing_rolls_back_the_whole_release(self) -> None:
+        record = services._record_success
+
+        def explode_on_second(event, change, **kwargs):
+            if event.pk == self.participation_event.pk:
+                raise RuntimeError("database went away")
+            return record(event, change, **kwargs)
+
+        with (
+            mock.patch("events.services._record_success", side_effect=explode_on_second),
+            self.assertRaises(RuntimeError),
+        ):
+            collect(self.labour_force())
+        # The first event was written in full before the second blew up.
+        self.assert_nothing_collected()
+
+    def test_dry_run_reports_without_writing(self) -> None:
+        report = collect(self.labour_force(), dry_run=True)
+        self.assertEqual([change.outcome for change in report.changes], ["updated", "updated"])
+        self.assertIn("actual: — → 4.9", describe_changes(report.changes[0].changes))
+        self.assertEqual(report.attempts, ())
+        self.assert_nothing_collected()
+
+    def test_dry_run_still_refuses_an_unsafe_release(self) -> None:
+        with self.assertRaises(CollectionError):
+            collect(
+                [PublisherResult(self.unemployment, OCTOBER, actual=Decimal("NaN"))], dry_run=True
+            )
+        self.assert_nothing_collected()
+
+
+class RecordFailureTests(CollectionTestCase):
+    """record_failure: log why an attempt failed and when to try again."""
+
+    @classmethod
+    def setUpTestData(cls) -> None:
+        super().setUpTestData()
+        cls.unemployment_event = cls.schedule(cls.unemployment, consensus=Decimal("4.5"))
+        cls.participation_event = cls.schedule(cls.participation, consensus=Decimal("64.2"))
+
+    def fail_attempt(self, events=None, **overrides) -> list[FetchAttempt]:
+        options = {
+            "source_url": RELEASE_URL,
+            "parser_version": PARSER,
+            "error": "HTTP 503 from the publisher",
+            "next_attempt_at": NOW + timedelta(minutes=4),
+            **overrides,
+        }
+        return record_failure(
+            events if events is not None else [self.unemployment_event], **options
+        )
+
+    def test_failure_is_logged_and_a_retry_scheduled(self) -> None:
+        with clock():
+            (attempt,) = self.fail_attempt()
+        self.assertEqual(attempt.event, self.unemployment_event)
+        self.assertEqual(
+            (
+                attempt.outcome,
+                attempt.error,
+                attempt.source_url,
+                attempt.parser_version,
+                attempt.attempted_at,
+            ),
+            (FetchAttempt.Outcome.FAILED, "HTTP 503 from the publisher", RELEASE_URL, PARSER, NOW),
+        )
+        self.assertIsNone(attempt.retrieved_at)  # nothing came back to retrieve
+        state = self.unemployment_event.collection_state
+        self.assertEqual(
+            (state.status, state.attempt_count, state.next_attempt_at, state.last_attempt_at),
+            (CollectionState.Status.RETRYING, 1, NOW + timedelta(minutes=4), NOW),
+        )
+        self.assertEqual(
+            (state.last_success_at, state.last_error), (None, "HTTP 503 from the publisher")
+        )
+
+    def test_failure_without_a_next_attempt_means_retries_are_exhausted(self) -> None:
+        self.fail_attempt(next_attempt_at=None)
+        state = self.unemployment_event.collection_state
+        self.assertEqual(
+            (state.status, state.next_attempt_at, state.attempt_count),
+            (CollectionState.Status.EXHAUSTED, None, 1),
+        )
+
+    def test_each_failure_adds_one_attempt(self) -> None:
+        with clock():
+            self.fail_attempt()
+            self.fail_attempt()
+        self.assertEqual(self.unemployment_event.collection_state.attempt_count, 2)
+        self.assertEqual(self.unemployment_event.fetch_attempts.count(), 2)
+
+    def test_recording_a_failure_leaves_no_cached_state_on_the_callers_instance(self) -> None:
+        # Regression: creating the state through the caller's own instance made
+        # Django cache that first copy on it, hiding every later attempt.
+        event = self.unemployment_event
+        self.fail_attempt()
+        self.assertNotIn("collection_state", event._state.fields_cache)
+        self.fail_attempt()
+        self.assertEqual(event.collection_state.attempt_count, 2)
+
+    def test_a_later_success_clears_the_failure(self) -> None:
+        self.fail_attempt()
+        with clock():
+            collect([PublisherResult(self.unemployment, OCTOBER, actual=Decimal("4.9"))])
+        state = self.unemployment_event.collection_state
+        self.assertEqual(
+            (
+                state.status,
+                state.attempt_count,
+                state.next_attempt_at,
+                state.last_error,
+                state.last_success_at,
+            ),
+            (CollectionState.Status.COLLECTED, 0, None, "", NOW),
+        )
+
+    def test_failure_never_touches_stored_values(self) -> None:
+        self.unemployment_event.actual = Decimal("4.9")
+        self.unemployment_event.source_url = RELEASE_URL
+        self.unemployment_event.save()
+        self.fail_attempt()
+        event = Event.objects.get(pk=self.unemployment_event.pk)
+        self.assertEqual((event.actual, event.source_url), (Decimal("4.9"), RELEASE_URL))
+        self.assertEqual(ResultRevision.objects.count(), 0)
+        # The state describes the last success, which this was not.
+        self.assertEqual(event.collection_state.source_url, "")
+
+    def test_the_same_event_listed_twice_counts_once(self) -> None:
+        self.fail_attempt([self.unemployment_event, self.unemployment_event])
+        self.assertEqual(FetchAttempt.objects.count(), 1)
+        self.assertEqual(self.unemployment_event.collection_state.attempt_count, 1)
+
+    def test_one_fetch_covering_several_events_shares_a_moment(self) -> None:
+        attempts = self.fail_attempt([self.unemployment_event, self.participation_event])
+        self.assertEqual(len({attempt.attempted_at for attempt in attempts}), 1)
+        self.assertEqual(
+            self.participation_event.collection_state.status, CollectionState.Status.RETRYING
+        )
+
+    def test_a_failure_must_say_why(self) -> None:
+        with self.assertRaises(CollectionError) as caught:
+            record_failure(
+                [],
+                source_url="not a url",
+                parser_version="",
+                error="  ",
+                next_attempt_at=datetime(2026, 11, 19, 11, 32),
+            )
+        self.assertEqual(
+            caught.exception.problems,
+            [
+                "source_url must be a valid http(s) URL",
+                "parser_version is required",
+                "no events to record",
+                "error is required: a failed attempt must say why",
+                "next_attempt_at must be a timezone-aware datetime",
+            ],
+        )
+        self.assertEqual(FetchAttempt.objects.count(), 0)
+
+
+class CollectionAuditModelTests(CollectionTestCase):
+    """The audit models: relationships, delete protection and timestamp storage."""
+
+    @classmethod
+    def setUpTestData(cls) -> None:
+        super().setUpTestData()
+        cls.unemployment_event = cls.schedule(cls.unemployment, consensus=Decimal("4.5"))
+
+    def test_event_links_to_its_state_attempts_and_revisions(self) -> None:
+        attempt = self.collect_one()
+        record_failure(
+            [self.unemployment_event],
+            source_url=RELEASE_URL,
+            parser_version=PARSER,
+            error="HTTP 503 from the publisher",
+            next_attempt_at=None,
+        )
+        event = Event.objects.get(pk=self.unemployment_event.pk)
+        self.assertEqual(event.collection_state, CollectionState.objects.get(event=event))
+        self.assertEqual(
+            [a.outcome for a in event.fetch_attempts.all()],  # newest first
+            [FetchAttempt.Outcome.FAILED, FetchAttempt.Outcome.SUCCEEDED],
+        )
+        self.assertEqual(list(event.revisions.all()), list(attempt.revisions.all()))
+        (revision,) = attempt.revisions.all()
+        self.assertEqual(revision.event, event)
+        self.assertEqual(str(revision), "Unemployment Rate - OCT 2026 · actual: — → 4.900")
+        self.assertEqual(
+            str(event.collection_state), "Unemployment Rate - OCT 2026 · Retries exhausted"
+        )
+
+    def test_deleting_an_event_deletes_its_state(self) -> None:
+        CollectionState.objects.create(
+            event=self.unemployment_event, status=CollectionState.Status.COLLECTED
+        )
+        self.unemployment_event.delete()
+        self.assertFalse(CollectionState.objects.exists())
+
+    def test_audit_rows_protect_their_event(self) -> None:
+        self.collect_one()
+        with self.assertRaises(ProtectedError):
+            self.unemployment_event.delete()
+
+    def test_revisions_protect_their_attempt(self) -> None:
+        attempt = self.collect_one()
+        with self.assertRaises(ProtectedError):
+            attempt.delete()
+
+    def test_timestamps_round_trip_as_aware_utc(self) -> None:
+        # 11:31 in Sydney is 01:31 UTC under AEST and 00:31 UTC under AEDT.
+        june = self.schedule(self.unemployment, reference_period=date(2026, 6, 1))
+        for event, moment, utc_hour in (
+            (june, sydney_datetime(2026, 7, 16, 11, 31), 1),
+            (self.unemployment_event, sydney_datetime(2026, 11, 19, 11, 31), 0),
+        ):
+            with self.subTest(moment=moment):
+                period = event.reference_period
+                with mock.patch("events.services.timezone.now", return_value=moment):
+                    record_results(
+                        [PublisherResult(self.unemployment, period, actual=Decimal("4.9"))],
+                        source_url=RELEASE_URL,
+                        retrieved_at=moment,
+                        parser_version=PARSER,
+                    )
+                attempt = FetchAttempt.objects.get(event=event)
+                stored = (
+                    attempt.attempted_at,
+                    attempt.retrieved_at,
+                    event.collection_state.last_attempt_at,
+                    event.collection_state.last_success_at,
+                    event.collection_state.retrieved_at,
+                )
+                for value in stored:
+                    self.assertEqual(value, moment)
+                    self.assertEqual(value.tzinfo, UTC)
+                    self.assertEqual(value.hour, utc_hour)
+
+    def test_one_revision_per_field_per_attempt(self) -> None:
+        attempt = self.collect_one()
+        with self.assertRaises(IntegrityError):
+            ResultRevision.objects.create(
+                event=self.unemployment_event,
+                attempt=attempt,
+                field=ResultRevision.Field.ACTUAL,
+                new_value=Decimal("1"),
+            )
+
+    def test_migrations_match_the_models(self) -> None:
+        # A drifted migration would ship a schema that differs from the models.
+        out = StringIO()
+        management.call_command("makemigrations", "events", "--check", "--dry-run", stdout=out)
+        self.assertIn("No changes detected", out.getvalue())
 
 
 class EventListViewTests(TestCase):
@@ -940,3 +1660,131 @@ class EventAdminTests(TestCase):
         self.assertEqual(response.status_code, 302)
         event.refresh_from_db()
         self.assertIsNone(event.previous)
+
+
+class CollectionAdminTests(CollectionTestCase):
+    """The collector's records in the admin: visible, and never editable."""
+
+    url = "/admin/events/event/"
+
+    @classmethod
+    def setUpTestData(cls) -> None:
+        super().setUpTestData()
+        cls.user = get_user_model().objects.create_superuser(
+            username="admin", email="admin@example.com", password="test-pass-123"
+        )
+        cls.unemployment_event = cls.schedule(cls.unemployment, consensus=Decimal("4.5"))
+        cls.participation_event = cls.schedule(cls.participation, consensus=Decimal("64.2"))
+
+    def setUp(self) -> None:
+        self.client.force_login(self.user)
+
+    def event_page(self, event: Event | None = None):
+        return self.client.get(f"{self.url}{(event or self.unemployment_event).pk}/change/")
+
+    def exhaust(self, event: Event) -> None:
+        record_failure(
+            [event],
+            source_url=RELEASE_URL,
+            parser_version=PARSER,
+            error="HTTP 503 from the publisher",
+            next_attempt_at=None,
+        )
+
+    def test_audit_changelists_render(self) -> None:
+        self.collect_one()
+        for url in ("/admin/events/fetchattempt/", "/admin/events/resultrevision/"):
+            with self.subTest(url=url):
+                response = self.client.get(url)
+                self.assertEqual(response.status_code, 200)
+                # No way in to add, and no bulk delete on offer.
+                self.assertNotContains(response, f"{url}add/")
+                self.assertNotContains(response, "delete_selected")
+
+    def test_audit_rows_cannot_be_added_edited_or_deleted(self) -> None:
+        attempt = self.collect_one()
+        for base, pk in (
+            ("/admin/events/fetchattempt/", attempt.pk),
+            ("/admin/events/resultrevision/", attempt.revisions.get().pk),
+        ):
+            with self.subTest(model=base):
+                self.assertEqual(self.client.get(f"{base}add/").status_code, 403)
+                self.assertEqual(self.client.get(f"{base}{pk}/change/").status_code, 200)
+                self.assertEqual(
+                    self.client.post(f"{base}{pk}/change/", {"error": "x"}).status_code, 403
+                )
+                self.assertEqual(self.client.get(f"{base}{pk}/delete/").status_code, 403)
+                self.assertEqual(self.client.post(f"{base}{pk}/delete/").status_code, 403)
+
+    def test_attempt_page_is_read_only_and_shows_the_evidence(self) -> None:
+        attempt = self.collect_one()
+        response = self.client.get(f"/admin/events/fetchattempt/{attempt.pk}/change/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, RELEASE_URL)
+        self.assertContains(response, PARSER)
+        self.assertContains(response, "Unemployment Rate")
+        # The change it made, old → new.
+        self.assertContains(response, "4.900")
+        self.assertNotContains(response, 'name="error"')  # no field is an input
+        self.assertNotContains(response, 'name="_save"')
+
+    def test_event_page_shows_the_whole_collection_history(self) -> None:
+        with clock():
+            collect([PublisherResult(self.unemployment, OCTOBER, actual=Decimal("4.9"))])
+            self.exhaust(self.unemployment_event)
+        response = self.event_page()
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Collection state")
+        self.assertContains(response, "Retries exhausted")
+        self.assertContains(response, "HTTP 503 from the publisher")
+        self.assertContains(response, RELEASE_URL)
+        self.assertContains(response, "actual: — → 4.9")  # the attempt's "Changed" column
+        self.assertContains(response, 'id="fetch_attempts-group"')
+
+    def test_event_without_collection_history_shows_no_audit_sections(self) -> None:
+        # (The sidebar always links to the "Fetch attempts" changelist, so look
+        # for the inline groups themselves.)
+        response = self.event_page(self.unemployment_event)
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, 'id="collection_state-group"')
+        self.assertNotContains(response, 'id="fetch_attempts-group"')
+        self.assertNotContains(self.client.get(f"{self.url}add/"), 'id="fetch_attempts-group"')
+
+    def test_saving_an_event_leaves_its_audit_rows_alone(self) -> None:
+        self.collect_one()
+        response = self.client.post(
+            f"{self.url}{self.unemployment_event.pk}/change/",
+            {
+                "indicator": str(self.unemployment.pk),
+                "reference_period": "2026-10-01",
+                "release_at_0": "2026-11-19",
+                "release_at_1": "11:30:00",
+                "actual": "4.9",
+                "previous": "",
+                "consensus": "4.5",
+                "source_url": RELEASE_URL,
+                "notes": "edited by hand",
+                "save": "Save",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        self.unemployment_event.refresh_from_db()
+        self.assertEqual(self.unemployment_event.notes, "edited by hand")
+        self.assertEqual(FetchAttempt.objects.count(), 1)
+        self.assertEqual(ResultRevision.objects.count(), 1)
+
+    def test_event_changelist_shows_and_filters_collection_status(self) -> None:
+        self.collect_one()
+        self.exhaust(self.participation_event)
+        response = self.client.get(self.url)
+        self.assertContains(response, '<td class="field-collection_status">Collected</td>')
+        self.assertContains(response, '<td class="field-collection_status">Retries exhausted</td>')
+        self.assertContains(response, "?collection_state__status__exact=exhausted")
+        exhausted = self.client.get(self.url, {"collection_state__status__exact": "exhausted"})
+        self.assertEqual(list(exhausted.context["cl"].queryset), [self.participation_event])
+        collected = self.client.get(self.url, {"collection_state__status__exact": "collected"})
+        self.assertEqual(list(collected.context["cl"].queryset), [self.unemployment_event])
+
+    def test_event_changelist_shows_a_dash_when_never_collected(self) -> None:
+        response = self.client.get(self.url)
+        self.assertContains(response, '<td class="field-collection_status">—</td>')

@@ -7,21 +7,23 @@ Blank cells are skipped rather than stored as NULL: the importer only fills,
 so re-running an old batch can't wipe a value recorded since (clearing a value
 is an admin action).
 
-Nothing is written unless every row of every file validates.
+Nothing is written unless every row of every file validates. The writes
+themselves go through ``events.services.upsert_event`` — the same identity and
+blank-never-clears rules the automated result collector uses.
 """
 
 import csv
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.utils import timezone
 
-from events.models import Event, Indicator
+from events.models import Indicator
+from events.services import describe_changes, parse_decimal, upsert_event
 
 COLUMNS = (
     "indicator",
@@ -48,11 +50,6 @@ class ParsedRow:
     reference_period: date
     release_at: datetime
     values: dict[str, object]
-
-    @property
-    def label(self) -> str:
-        event = Event(indicator=self.indicator, reference_period=self.reference_period)
-        return f"{self.indicator.name} · {event.reference_period_label}"
 
 
 def parse_row(
@@ -92,14 +89,11 @@ def parse_row(
 
     values: dict[str, object] = {}
     for column in NUMERIC_COLUMNS:
-        if not cells.get(column):
-            continue
-        try:
-            values[column] = Decimal(cells[column])
-        except InvalidOperation:
-            return None, f"{column} must be a number"
-        if not values[column].is_finite():
-            return None, f"{column} must be a finite number"
+        number, error = parse_decimal(column, cells.get(column))
+        if error:
+            return None, error
+        if number is not None:
+            values[column] = number
     for column in ("source_url", "notes"):
         if cells.get(column):
             values[column] = cells[column]
@@ -161,52 +155,22 @@ def read_batch(
     return rows, errors
 
 
-def _changes(event: Event | None, row: ParsedRow) -> dict[str, object]:
-    """Fields the row would set on ``event``: all of them when creating."""
-    wanted: dict[str, object] = {"release_at": row.release_at, **row.values}
-    if event is None:
-        return wanted
-    return {field: value for field, value in wanted.items() if getattr(event, field) != value}
-
-
-def _show(field: str, value: object) -> str:
-    if value is None:
-        return "—"
-    if field == "release_at":
-        return timezone.localtime(value).strftime(RELEASE_FORMAT)
-    return str(value)
-
-
-def _describe(event: Event, changes: dict[str, object]) -> str:
-    return ", ".join(
-        f"{field}: {_show(field, getattr(event, field))} → {_show(field, value)}"
-        for field, value in changes.items()
-    )
-
-
 def _apply(rows: list[ParsedRow], write: bool, out) -> tuple[int, int, int]:
     """Create/update from ``rows`` unless ``write`` is False. Returns the counts."""
     created = updated = unchanged = 0
     for row in rows:
-        event = Event.objects.filter(
-            indicator=row.indicator, reference_period=row.reference_period
-        ).first()
-        changes = _changes(event, row)
-        if event is None:
+        change = upsert_event(
+            row.indicator,
+            row.reference_period,
+            {"release_at": row.release_at, **row.values},
+            write=write,
+        )
+        if change.created:
             created += 1
-            out(f"create  {row.label}")
-            if write:
-                Event.objects.create(
-                    indicator=row.indicator, reference_period=row.reference_period, **changes
-                )
-        elif changes:
+            out(f"create  {change.label}")
+        elif change.changes:
             updated += 1
-            out(f"update  {row.label} ({_describe(event, changes)})")
-            if write:
-                for field, value in changes.items():
-                    setattr(event, field, value)
-                # auto_now only fires for the fields named here.
-                event.save(update_fields=[*changes, "updated_at"])
+            out(f"update  {change.label} ({describe_changes(change.changes)})")
         else:
             unchanged += 1
     return created, updated, unchanged

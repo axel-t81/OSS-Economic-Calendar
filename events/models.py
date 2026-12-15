@@ -1,4 +1,5 @@
-"""Core domain models: Indicator (catalogue) and Event (one release period)."""
+"""Core domain models: Indicator (catalogue), Event (one release period) and the
+records the automated result collector keeps about its work."""
 
 from decimal import Decimal
 
@@ -150,3 +151,125 @@ class Event(models.Model):
             quarter = (self.reference_period.month - 1) // 3 + 1
             return f"Q{quarter} {self.reference_period.year}"
         return self.reference_period.strftime("%b %Y").upper()
+
+
+class CollectionState(models.Model):
+    """The collector's bookkeeping for one event: what to try next, and how the last try went.
+
+    A snapshot, not a history — rewritten on every recorded attempt, and created
+    by the first one. ``last_attempt_at``, ``attempt_count``, ``next_attempt_at``,
+    ``status`` and ``last_error`` describe the latest attempt of either kind;
+    ``last_success_at``, ``retrieved_at``, ``source_url`` and ``parser_version``
+    describe the last attempt that succeeded.
+    """
+
+    class Status(models.TextChoices):
+        COLLECTED = "collected", "Collected"
+        RETRYING = "retrying", "Retry scheduled"
+        EXHAUSTED = "exhausted", "Retries exhausted"
+
+    event = models.OneToOneField(Event, on_delete=models.CASCADE, related_name="collection_state")
+    status = models.CharField(max_length=12, choices=Status.choices)
+    next_attempt_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text=(
+            "When the collector should try next; blank once collected, or when retries run out."
+        ),
+    )
+    attempt_count = models.PositiveIntegerField(
+        default=0, help_text="Failed attempts in a row; reset to 0 by a successful one."
+    )
+    last_attempt_at = models.DateTimeField(null=True, blank=True)
+    last_success_at = models.DateTimeField(null=True, blank=True)
+    retrieved_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="When the publisher page behind the stored values was last retrieved.",
+    )
+    source_url = models.URLField(
+        blank=True, help_text="Publisher page the stored values were read from."
+    )
+    parser_version = models.CharField(
+        max_length=100, blank=True, help_text="Adapter name and version behind the stored values."
+    )
+    last_error = models.TextField(
+        blank=True, help_text="Why the latest attempt failed; blank when it succeeded."
+    )
+
+    def __str__(self) -> str:
+        return f"{self.event} · {self.get_status_display()}"
+
+
+class FetchAttempt(models.Model):
+    """One collector attempt against one event's publisher release. Append-only.
+
+    A release that publishes several indicators gives one row per event, all
+    sharing ``attempted_at``. Rows are never edited or deleted: a later try adds
+    a row, and the :class:`ResultRevision` rows hang off the ones that changed a
+    value. ``event`` is protected so that a collection history outlives attempts
+    to tidy the calendar.
+    """
+
+    class Outcome(models.TextChoices):
+        SUCCEEDED = "succeeded", "Succeeded"
+        FAILED = "failed", "Failed"
+
+    event = models.ForeignKey(Event, on_delete=models.PROTECT, related_name="fetch_attempts")
+    # Set by events.services whenever an attempt is recorded; the admin shows
+    # attempts read-only, and the field stays editable on the model so a fixture
+    # dump keeps it.
+    attempted_at = models.DateTimeField(help_text="When the attempt was recorded.")
+    outcome = models.CharField(max_length=12, choices=Outcome.choices)
+    source_url = models.URLField(help_text="Publisher page that was fetched.")
+    retrieved_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="When the page was retrieved; blank when the fetch failed before that.",
+    )
+    parser_version = models.CharField(max_length=100, help_text="Adapter name and version.")
+    error = models.TextField(
+        blank=True, help_text="Why the attempt failed; blank when it succeeded."
+    )
+    notes = models.TextField(
+        blank=True, help_text="Parser/evidence notes: where on the page the values were read."
+    )
+
+    class Meta:
+        ordering = ["-attempted_at", "-pk"]
+
+    def __str__(self) -> str:
+        when = timezone.localtime(self.attempted_at).strftime("%Y-%m-%d %H:%M")
+        return f"{self.event} · {self.get_outcome_display().lower()} · {when}"
+
+
+class ResultRevision(models.Model):
+    """One automated change to an event's ``actual`` or ``previous``. Append-only.
+
+    The first collected value is recorded too, with ``old_value`` blank, so the
+    trail holds every value the collector has ever written, each pointing at the
+    attempt (source page, retrieval time, parser) it came from.
+    """
+
+    class Field(models.TextChoices):
+        ACTUAL = "actual", "Actual"
+        PREVIOUS = "previous", "Previous"
+
+    event = models.ForeignKey(Event, on_delete=models.PROTECT, related_name="revisions")
+    attempt = models.ForeignKey(FetchAttempt, on_delete=models.PROTECT, related_name="revisions")
+    field = models.CharField(max_length=8, choices=Field.choices)
+    old_value = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    new_value = models.DecimalField(max_digits=12, decimal_places=3)
+
+    class Meta:
+        # Newest attempt first, ordered by id so no join is needed for the sort.
+        ordering = ["-attempt_id", "field"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["attempt", "field"], name="unique_revision_attempt_field"
+            ),
+        ]
+
+    def __str__(self) -> str:
+        old = "—" if self.old_value is None else self.old_value
+        return f"{self.event} · {self.field}: {old} → {self.new_value}"
