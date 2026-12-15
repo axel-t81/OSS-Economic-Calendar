@@ -20,7 +20,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.core.exceptions import ValidationError
 from django.core.validators import URLValidator
-from django.db import transaction
+from django.db import connection, transaction
 from django.utils import timezone
 
 from .models import CollectionState, Event, FetchAttempt, Indicator, ResultRevision
@@ -31,6 +31,15 @@ from .models import CollectionState, Event, FetchAttempt, Indicator, ResultRevis
 WRITABLE_FIELDS = ("release_at", "actual", "previous", "consensus", "source_url", "notes")
 RESULT_FIELDS = ResultRevision.Field.values
 COLLECTED_FIELDS = (*RESULT_FIELDS, "source_url")
+DECIMAL_FIELDS = ("actual", "previous", "consensus")
+
+# The numeric fields all share one DecimalField shape. Read it from the model so
+# the service can never drift from what the database can actually store.
+_EVENT_DECIMAL_FIELD = Event._meta.get_field("actual")
+DECIMAL_MAX_DIGITS = _EVENT_DECIMAL_FIELD.max_digits
+DECIMAL_PLACES = _EVENT_DECIMAL_FIELD.decimal_places
+_DECIMAL_QUANTUM = Decimal(1).scaleb(-DECIMAL_PLACES)
+_DECIMAL_CONTEXT = _EVENT_DECIMAL_FIELD.context  # prec=max_digits, ROUND_HALF_EVEN
 
 _url_is_web = URLValidator(schemes=["http", "https"])
 
@@ -115,20 +124,32 @@ def event_label(indicator: Indicator, reference_period: date) -> str:
 
 
 def parse_decimal(field: str, value: object) -> tuple[Decimal | None, str | None]:
-    """(number, None) for a finite value, (None, error) otherwise; blank is (None, None).
+    """(number, None) for a value the field can store, (None, error) otherwise.
 
-    Strings and floats go through ``str()`` so ``0.1`` is read as the decimal a
-    person would see, not the float's binary expansion.
+    Blank is (None, None). Strings and floats go through ``str()`` so ``0.1`` is
+    read as the decimal a person would see, not the float's binary expansion.
+    The number is fitted to the field's precision the same way Django stores it
+    (``ROUND_HALF_EVEN``), so a publisher's extra decimal places cannot cause a
+    value to be rewritten on every collection; a value that still will not fit
+    is refused before anything is written.
     """
     if value is None or value == "":
         return None, None
     try:
         number = value if isinstance(value, Decimal) else Decimal(str(value))
-    except InvalidOperation:
+    except (InvalidOperation, TypeError, ValueError):
         return None, f"{field} must be a number"
     if not number.is_finite():
         return None, f"{field} must be a finite number"
-    return number, None
+    try:
+        fitted = number.quantize(_DECIMAL_QUANTUM, context=_DECIMAL_CONTEXT)
+    except InvalidOperation:
+        return (
+            None,
+            f"{field} must fit the field "
+            f"(at most {DECIMAL_MAX_DIGITS} digits, {DECIMAL_PLACES} decimal places)",
+        )
+    return fitted, None
 
 
 def find_event(indicator: Indicator, reference_period: date) -> Event | None:
@@ -144,16 +165,26 @@ def _wanted(values: Mapping[str, object], allowed: Sequence[str]) -> dict[str, o
     """``values`` in ``allowed`` order, keeping only the fields that carry something.
 
     An empty string or None means "not supplied", never "clear" — dropping it
-    here is what makes re-running with blanks harmless.
+    here is what makes re-running with blanks harmless. Numeric fields are
+    fitted to the stored precision (and refused if they cannot fit), so direct
+    callers of :func:`upsert_event` get the same safety as the CSV and collector
+    paths.
     """
     unknown = sorted(set(values) - set(allowed))
     if unknown:
         raise ValueError(f"field(s) not writable here: {', '.join(unknown)}")
-    return {
+    wanted = {
         field: values[field]
         for field in allowed
         if field in values and values[field] is not None and values[field] != ""
     }
+    for field in DECIMAL_FIELDS:
+        if field in wanted:
+            number, error = parse_decimal(field, wanted[field])
+            if error:
+                raise ValueError(error)
+            wanted[field] = number
+    return wanted
 
 
 def _diff(event: Event, wanted: Mapping[str, object]) -> tuple[FieldChange, ...]:
@@ -210,6 +241,12 @@ def format_value(field: str, value: object) -> str:
         return "—"
     if field == "release_at":
         return timezone.localtime(value).strftime("%Y-%m-%d %H:%M")
+    if isinstance(value, Decimal):
+        # Stored decimals carry the field's trailing zeros ("4.700"); show the
+        # value as written ("4.7") without changing how it compares.
+        if not value:
+            return "0"
+        return format(value.normalize(), "f")
     return str(value)
 
 
@@ -227,17 +264,75 @@ def _is_date(value: object) -> bool:
     return isinstance(value, date) and not isinstance(value, datetime)
 
 
+def _aware_datetime_problem(name: str, value: object) -> str | None:
+    """Why ``value`` is not a usable aware datetime, or None when it is."""
+    if not isinstance(value, datetime) or not timezone.is_aware(value):
+        return f"{name} must be a timezone-aware datetime"
+    return None
+
+
+def _resolve_indicator(
+    reference: object,
+    number: int,
+    by_name: Mapping[str, Indicator],
+    by_pk: Mapping[int, Indicator],
+) -> tuple[Indicator | None, str | None]:
+    """Resolve a :class:`PublisherResult`'s indicator reference to a catalogue row."""
+    if isinstance(reference, str):
+        indicator = by_name.get(reference)
+        if indicator is None:
+            return None, f"result {number}: unknown indicator '{reference}'"
+        return indicator, None
+    if isinstance(reference, Indicator):
+        if reference.pk is None:
+            return None, f"result {number}: indicator '{reference.name}' is not saved"
+        indicator = by_pk.get(reference.pk)
+        if indicator is None:
+            return None, f"result {number}: unknown indicator '{reference.name}'"
+        return indicator, None
+    return None, f"result {number}: indicator must be an Indicator or its exact name"
+
+
+def _indicator_lookup(
+    results: Sequence["PublisherResult"],
+) -> tuple[dict[str, Indicator], dict[int, Indicator]]:
+    """Fetch every indicator a release refers to, fresh from the database."""
+    names = {result.indicator for result in results if isinstance(result.indicator, str)}
+    pks = {
+        result.indicator.pk
+        for result in results
+        if isinstance(result.indicator, Indicator) and result.indicator.pk is not None
+    }
+    return (
+        Indicator.objects.in_bulk(names, field_name="name"),
+        Indicator.objects.in_bulk(pks),
+    )
+
+
+def _load_events_for_write(event_pks: Sequence[int]) -> dict[int, Event]:
+    """Load the events fresh inside the write transaction.
+
+    Never diff or save an event loaded during validation: another writer (an
+    admin edit, or a previous collector run) may have changed it since. On a
+    backend with row locks, ``select_for_update`` holds the rows until commit.
+    """
+    queryset = Event.objects.select_related("indicator").filter(pk__in=event_pks)
+    if connection.features.has_select_for_update:
+        queryset = queryset.select_for_update()
+    return {event.pk: event for event in queryset}
+
+
 def _check_evidence(source_url: str, parser_version: str) -> list[str]:
     """Problems with the evidence that every recorded attempt has to carry."""
     problems = []
-    if not (source_url or "").strip():
+    if not isinstance(source_url, str) or not source_url.strip():
         problems.append("source_url is required: every automated value needs a publisher page")
     else:
         try:
             _url_is_web(source_url)
         except ValidationError:
             problems.append("source_url must be a valid http(s) URL")
-    if not (parser_version or "").strip():
+    if not isinstance(parser_version, str) or not parser_version.strip():
         problems.append("parser_version is required")
     return problems
 
@@ -302,7 +397,7 @@ def _record_success(
 
 
 def record_results(
-    results: Sequence[PublisherResult],
+    results: Iterable[PublisherResult],
     *,
     source_url: str,
     retrieved_at: datetime,
@@ -313,23 +408,25 @@ def record_results(
     """Write one publisher release — every result and its audit trail, or nothing.
 
     The whole release is checked first: the evidence, each value, duplicates,
-    and that a scheduled event exists for every result. If any part is unsafe,
-    :class:`CollectionError` is raised before anything is written. Only
-    ``actual``, ``previous`` and ``source_url`` are ever set; the forecast, the
-    schedule and the notes are left exactly as they were, and no event is ever
-    created here. With ``dry_run`` nothing is written at all.
+    and that a scheduled event exists for every result. Every problem is
+    collected before raising :class:`CollectionError`, and nothing is written
+    unless the release is clean. Only ``actual``, ``previous`` and ``source_url``
+    are ever set; the forecast, the schedule and the notes are left exactly as
+    they were, and no event is ever created here. With ``dry_run`` nothing is
+    written at all.
+
+    Events are re-read inside the write transaction and diffed against that
+    fresh copy, so a concurrent edit cannot leave a stale value or revision.
     """
+    results = list(results) if results is not None else []
     if not results:
         raise CollectionError(["no results to record"])
     problems = _check_evidence(source_url, parser_version)
-    if not timezone.is_aware(retrieved_at):
-        problems.append("retrieved_at must be a timezone-aware datetime")
+    timestamp_problem = _aware_datetime_problem("retrieved_at", retrieved_at)
+    if timestamp_problem:
+        problems.append(timestamp_problem)
 
-    # Pass one: check every result against the catalogue and against the others.
-    indicators = Indicator.objects.in_bulk(
-        [result.indicator for result in results if isinstance(result.indicator, str)],
-        field_name="name",
-    )
+    indicators_by_name, indicators_by_pk = _indicator_lookup(results)
     prepared = []
     first_seen: dict[tuple[int, date], int] = {}
     for number, result in enumerate(results, start=1):
@@ -338,13 +435,11 @@ def record_results(
             # truncated; say so instead.
             problems.append(f"result {number}: reference_period must be a date")
             continue
-        indicator = (
-            indicators.get(result.indicator)
-            if isinstance(result.indicator, str)
-            else result.indicator
+        indicator, indicator_problem = _resolve_indicator(
+            result.indicator, number, indicators_by_name, indicators_by_pk
         )
-        if indicator is None:
-            problems.append(f"result {number}: unknown indicator '{result.indicator}'")
+        if indicator_problem:
+            problems.append(indicator_problem)
             continue
         label = event_label(indicator, result.reference_period)
         if not indicator.is_active:
@@ -372,36 +467,55 @@ def record_results(
             continue
         first_seen[key] = number
         prepared.append((result, indicator, wanted, label))
-    if problems:
-        raise CollectionError(problems)
 
-    # Pass two: every result must land on an event that is already scheduled.
-    events = []
+    # Check scheduled events even when an earlier pass already found problems,
+    # so one run reports every reason a release cannot be applied.
+    candidates: list[tuple[int, PublisherResult, dict[str, object], str]] = []
     for result, indicator, wanted, label in prepared:
         event = find_event(indicator, result.reference_period)
         if event is None:
             problems.append(f"{label}: no scheduled event for this indicator and reference period")
             continue
-        events.append((event, result, {**wanted, "source_url": source_url}))
+        candidates.append((event.pk, result, {**wanted, "source_url": source_url}, label))
     if problems:
         raise CollectionError(problems)
 
+    def missing_event_problems(events: Mapping[int, Event]) -> list[str]:
+        return [
+            f"{label}: no scheduled event for this indicator and reference period"
+            for event_pk, _, _, label in candidates
+            if event_pk not in events
+        ]
+
     if dry_run:
+        events = Event.objects.select_related("indicator").in_bulk(
+            [event_pk for event_pk, _, _, _ in candidates]
+        )
+        missing = missing_event_problems(events)
+        if missing:
+            raise CollectionError(missing)
         return CollectionReport(
             changes=tuple(
-                EventChange(event, False, _diff(event, wanted)) for event, _, wanted in events
+                EventChange(events[event_pk], False, _diff(events[event_pk], wanted))
+                for event_pk, _, wanted, _ in candidates
             ),
             attempts=(),
         )
 
-    # Pass three: write all of it, or none of it.
+    # Write all of it, or none of it, against events read inside the transaction.
     with transaction.atomic():
+        fresh_events = _load_events_for_write([event_pk for event_pk, _, _, _ in candidates])
+        missing = missing_event_problems(fresh_events)
+        if missing:
+            raise CollectionError(missing)
         attempted_at = timezone.now()
         changes, attempts = [], []
-        for event, result, wanted in events:
+        for event_pk, result, wanted, _ in candidates:
+            event = fresh_events[event_pk]
             change = EventChange(event, False, _diff(event, wanted))
             if change.changes:
                 apply_changes(event, change.changes)
+            evidence = str(result.evidence or "").strip()
             attempts.append(
                 _record_success(
                     event,
@@ -410,9 +524,7 @@ def record_results(
                     source_url=source_url,
                     retrieved_at=retrieved_at,
                     parser_version=parser_version,
-                    notes="\n".join(
-                        part for part in (notes.strip(), result.evidence.strip()) if part
-                    ),
+                    notes="\n".join(part for part in (str(notes or "").strip(), evidence) if part),
                 )
             )
             changes.append(change)
@@ -443,8 +555,10 @@ def record_failure(
     if not (error or "").strip():
         problems.append("error is required: a failed attempt must say why")
     for name, value in (("retrieved_at", retrieved_at), ("next_attempt_at", next_attempt_at)):
-        if value is not None and not timezone.is_aware(value):
-            problems.append(f"{name} must be a timezone-aware datetime")
+        if value is not None:
+            timestamp_problem = _aware_datetime_problem(name, value)
+            if timestamp_problem:
+                problems.append(timestamp_problem)
     if problems:
         raise CollectionError(problems)
 

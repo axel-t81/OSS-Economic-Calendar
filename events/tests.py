@@ -472,6 +472,23 @@ class ImportEventsCommandTests(TestCase):
         self.assertIn("batch-1.csv:2: actual must be a finite number", message)
         self.assertIn("batch-1.csv:3: previous must be a finite number", message)
 
+    def test_numbers_too_large_for_the_field_are_rejected(self) -> None:
+        message = self.assert_rejected(
+            IMPORT_HEADER
+            + csv_row("Unemployment Rate", "2026-10-01", "2026-11-19 11:30", actual="1000000000")
+        )
+        self.assertIn("batch-1.csv:2: actual must fit the field", message)
+
+    def test_extra_decimal_places_are_fitted_and_the_rerun_is_unchanged(self) -> None:
+        body = IMPORT_HEADER + csv_row(
+            "Unemployment Rate", "2026-10-01", "2026-11-19 11:30", actual="4.9126"
+        )
+        self.run_import(body)
+        event = Event.objects.get(reference_period=date(2026, 10, 1))
+        self.assertEqual(event.actual, Decimal("4.913"))
+        out = self.run_import(body)
+        self.assertIn("0 created, 0 updated, 1 unchanged", out)
+
     def test_quarterly_reference_period_must_start_a_quarter(self) -> None:
         message = self.assert_rejected(
             IMPORT_HEADER
@@ -623,7 +640,7 @@ class CollectionTestCase(TestCase):
 
 
 class ParseDecimalTests(TestCase):
-    """The finite-number rule the CSV importer and the collector share."""
+    """The finite, field-fitted number rule the CSV importer and collector share."""
 
     def test_blank_means_not_supplied(self) -> None:
         self.assertEqual(parse_decimal("actual", ""), (None, None))
@@ -643,6 +660,29 @@ class ParseDecimalTests(TestCase):
                 self.assertEqual(
                     parse_decimal("actual", value), (None, "actual must be a finite number")
                 )
+
+    def test_extra_decimal_places_are_rounded_like_the_field_stores_them(self) -> None:
+        # Django's DecimalField quantizes with ROUND_HALF_EVEN, so fitting here
+        # means a re-read of the same page compares equal to the stored value.
+        for raw, expected in (
+            ("4.9124", Decimal("4.912")),
+            ("4.9125", Decimal("4.912")),
+            ("4.9126", Decimal("4.913")),
+            ("-4.9125", Decimal("-4.912")),
+            ("0.0004", Decimal("0.000")),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(parse_decimal("actual", raw), (expected, None))
+
+    def test_values_too_large_for_the_field_are_refused(self) -> None:
+        message = "actual must fit the field (at most 12 digits, 3 decimal places)"
+        for value in ("1000000000", "1234567890.123", "999999999.9995", "1E+50"):
+            with self.subTest(value=value):
+                self.assertEqual(parse_decimal("actual", value), (None, message))
+        self.assertEqual(parse_decimal("actual", "999999999.999"), (Decimal("999999999.999"), None))
+        self.assertEqual(
+            parse_decimal("actual", "999999999.9994"), (Decimal("999999999.999"), None)
+        )
 
 
 class UpsertEventTests(CollectionTestCase):
@@ -696,6 +736,16 @@ class UpsertEventTests(CollectionTestCase):
         )
         self.assertEqual(change.outcome, "unchanged")
         self.assertEqual(change.changes, ())
+
+    def test_extra_decimal_places_are_fitted_before_the_diff(self) -> None:
+        self.schedule(self.unemployment, actual=Decimal("4.913"))
+        change = upsert_event(self.unemployment, OCTOBER, {"actual": Decimal("4.9126")})
+        self.assertEqual(change.outcome, "unchanged")
+
+    def test_unstorable_value_is_refused_before_touching_the_database(self) -> None:
+        with self.assertRaisesMessage(ValueError, "actual must fit the field"):
+            upsert_event(self.unemployment, OCTOBER, {"actual": Decimal("1000000000")})
+        self.assertEqual(Event.objects.count(), 0)
 
     def test_unchanged_leaves_updated_at_alone(self) -> None:
         event = self.schedule(self.unemployment, actual=Decimal("4.9"))
@@ -953,9 +1003,155 @@ class RecordResultsTests(CollectionTestCase):
                 "Unemployment Rate · OCT 2026: duplicate of result 3 "
                 "(same indicator and reference period)",
                 "Participation Rate · OCT 2026: no actual or previous value to record",
+                "Old Series · OCT 2026: no scheduled event for this indicator and reference period",
             ],
         )
         self.assert_nothing_collected()
+
+    def test_a_bad_value_and_a_missing_event_are_reported_together(self) -> None:
+        # Regression (BugBot): pass two was skipped after pass-one problems.
+        unscheduled = make_indicator("Retail Trade (MoM)")
+        results = [
+            PublisherResult(self.unemployment, OCTOBER, actual=Decimal("NaN")),
+            PublisherResult(unscheduled, OCTOBER, actual=Decimal("1")),
+        ]
+        with self.assertRaises(CollectionError) as caught:
+            collect(results)
+        self.assertEqual(
+            caught.exception.problems,
+            [
+                "Unemployment Rate · OCT 2026: actual must be a finite number",
+                "Retail Trade (MoM) · OCT 2026: no scheduled event for this indicator "
+                "and reference period",
+            ],
+        )
+        self.assert_nothing_collected()
+
+    def test_extra_decimal_places_are_fitted_once_and_later_runs_settle(self) -> None:
+        # Regression (BugBot): comparing raw publisher decimals with the rounded
+        # stored value rewrote the same figure on every collection.
+        page = [
+            PublisherResult(
+                self.unemployment,
+                OCTOBER,
+                actual=Decimal("4.9126"),
+                previous=Decimal("4.9125"),
+            )
+        ]
+        collect(page)
+        event = Event.objects.get(pk=self.unemployment_event.pk)
+        self.assertEqual((event.actual, event.previous), (Decimal("4.913"), Decimal("4.912")))
+        self.assertEqual(
+            [(r.field, r.old_value, r.new_value) for r in event.revisions.all()],
+            [("actual", None, Decimal("4.913")), ("previous", None, Decimal("4.912"))],
+        )
+
+        again = collect(page)
+        self.assertEqual([change.outcome for change in again.changes], ["unchanged"])
+        self.assertEqual(event.revisions.count(), 2)
+        self.assertEqual(event.fetch_attempts.count(), 2)  # the check is still logged
+
+    def test_values_that_cannot_fit_the_field_are_refused_before_writing(self) -> None:
+        # Regression (BugBot): these passed validation and blew up while saving.
+        limit = "must fit the field (at most 12 digits, 3 decimal places)"
+        results = [
+            PublisherResult(self.unemployment, OCTOBER, actual=Decimal("1000000000")),
+            PublisherResult(self.participation, OCTOBER, previous=Decimal("999999999.9995")),
+        ]
+        with self.assertRaises(CollectionError) as caught:
+            collect(results)
+        self.assertEqual(
+            caught.exception.problems,
+            [
+                f"Unemployment Rate · OCT 2026: actual {limit}",
+                f"Participation Rate · OCT 2026: previous {limit}",
+            ],
+        )
+        self.assert_nothing_collected()
+
+    def test_concurrent_edit_before_the_write_is_used_for_the_diff_and_revision(self) -> None:
+        # Regression (BugBot): events loaded before the transaction could be stale.
+        self.unemployment_event.actual = Decimal("4.700")
+        self.unemployment_event.save(update_fields=["actual"])
+        original_find_event = services.find_event
+
+        def find_then_edit(indicator, reference_period):
+            event = original_find_event(indicator, reference_period)
+            # An admin edit lands after validation loaded the event.
+            Event.objects.filter(pk=event.pk).update(actual=Decimal("4.800"))
+            return event
+
+        with mock.patch("events.services.find_event", side_effect=find_then_edit):
+            collect([PublisherResult(self.unemployment, OCTOBER, actual=Decimal("4.9"))])
+        event = Event.objects.get(pk=self.unemployment_event.pk)
+        self.assertEqual(event.actual, Decimal("4.9"))
+        (revision,) = event.revisions.all()
+        self.assertEqual((revision.old_value, revision.new_value), (Decimal("4.8"), Decimal("4.9")))
+
+    def test_event_deleted_before_the_write_is_reported_without_writing_anything(self) -> None:
+        original_find_event = services.find_event
+
+        def find_then_delete(indicator, reference_period):
+            event = original_find_event(indicator, reference_period)
+            Event.objects.filter(pk=event.pk).delete()
+            return event
+
+        with mock.patch("events.services.find_event", side_effect=find_then_delete):
+            with self.assertRaises(CollectionError) as caught:
+                collect([PublisherResult(self.unemployment, OCTOBER, actual=Decimal("4.9"))])
+        self.assertEqual(
+            caught.exception.problems,
+            [
+                "Unemployment Rate · OCT 2026: no scheduled event for this indicator "
+                "and reference period"
+            ],
+        )
+        self.assertFalse(Event.objects.filter(pk=self.unemployment_event.pk).exists())
+        self.assertFalse(FetchAttempt.objects.exists())
+        self.assertFalse(ResultRevision.objects.exists())
+        self.assertFalse(CollectionState.objects.exists())
+
+    def test_retrieved_at_must_be_an_aware_datetime(self) -> None:
+        for value in (None, "2026-11-19T11:31:00+11:00", date(2026, 11, 19)):
+            with self.subTest(value=value), self.assertRaises(CollectionError) as caught:
+                record_results(
+                    [PublisherResult(self.unemployment, OCTOBER, actual=Decimal("4.9"))],
+                    source_url=RELEASE_URL,
+                    retrieved_at=value,
+                    parser_version=PARSER,
+                )
+            self.assertEqual(
+                caught.exception.problems, ["retrieved_at must be a timezone-aware datetime"]
+            )
+        self.assert_nothing_collected()
+
+    def test_indicator_references_must_resolve_to_saved_indicators(self) -> None:
+        unsaved = Indicator(
+            name="Unsaved Series",
+            frequency=Indicator.Frequency.MONTHLY,
+            measure=Indicator.Measure.LEVEL,
+            unit="%",
+            source=Indicator.Source.ABS,
+            source_release="Test Release",
+        )
+        results = [
+            PublisherResult(123, OCTOBER, actual=Decimal("1")),
+            PublisherResult(unsaved, OCTOBER, actual=Decimal("1")),
+        ]
+        with self.assertRaises(CollectionError) as caught:
+            collect(results)
+        self.assertEqual(
+            caught.exception.problems,
+            [
+                "result 1: indicator must be an Indicator or its exact name",
+                "result 2: indicator 'Unsaved Series' is not saved",
+            ],
+        )
+        self.assert_nothing_collected()
+
+    def test_results_can_be_any_iterable(self) -> None:
+        report = collect(iter([PublisherResult(self.unemployment, OCTOBER, actual=Decimal("4.9"))]))
+        self.assertEqual(report.changes[0].outcome, "updated")
 
     def test_a_page_that_is_not_a_web_url_is_refused(self) -> None:
         for source_url in ("ftp://abs.gov.au/release", "not a url"):
@@ -1139,6 +1335,25 @@ class RecordFailureTests(CollectionTestCase):
                 "parser_version is required",
                 "no events to record",
                 "error is required: a failed attempt must say why",
+                "next_attempt_at must be a timezone-aware datetime",
+            ],
+        )
+        self.assertEqual(FetchAttempt.objects.count(), 0)
+
+    def test_timestamps_must_be_aware_datetimes(self) -> None:
+        with self.assertRaises(CollectionError) as caught:
+            record_failure(
+                [self.unemployment_event],
+                source_url=RELEASE_URL,
+                parser_version=PARSER,
+                error="HTTP 503 from the publisher",
+                next_attempt_at="tomorrow",
+                retrieved_at=date(2026, 11, 19),
+            )
+        self.assertEqual(
+            caught.exception.problems,
+            [
+                "retrieved_at must be a timezone-aware datetime",
                 "next_attempt_at must be a timezone-aware datetime",
             ],
         )
