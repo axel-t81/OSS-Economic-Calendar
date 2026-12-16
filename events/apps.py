@@ -5,3 +5,8 @@ class EventsConfig(AppConfig):
     default_auto_field = "django.db.models.BigAutoField"
     name = "events"
     verbose_name = "Economic Calendar"
+
+    def ready(self) -> None:
+        from .adapters import register_adapters
+
+        register_adapters()
