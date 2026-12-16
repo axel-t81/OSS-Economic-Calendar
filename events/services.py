@@ -15,7 +15,7 @@ when to try again.
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 from django.core.exceptions import ValidationError
@@ -121,6 +121,20 @@ def event_label(indicator: Indicator, reference_period: date) -> str:
     """'Unemployment Rate · OCT 2026' for any indicator and reference period."""
     label = Event(indicator=indicator, reference_period=reference_period).reference_period_label
     return f"{indicator.name} · {label}"
+
+
+def reference_period_problem(indicator: Indicator, reference_period: date) -> str | None:
+    """Why a valid date is not aligned to the indicator's reporting period."""
+    if reference_period.day != 1:
+        return "reference_period must be the first day of the reference month"
+    if indicator.frequency == Indicator.Frequency.QUARTERLY and reference_period.month not in (
+        1,
+        4,
+        7,
+        10,
+    ):
+        return "reference_period must start a quarter (Jan/Apr/Jul/Oct) for a quarterly indicator"
+    return None
 
 
 def parse_decimal(field: str, value: object) -> tuple[Decimal | None, str | None]:
@@ -442,6 +456,10 @@ def record_results(
             problems.append(indicator_problem)
             continue
         label = event_label(indicator, result.reference_period)
+        period_problem = reference_period_problem(indicator, result.reference_period)
+        if period_problem:
+            problems.append(f"{label}: {period_problem}")
+            continue
         if not indicator.is_active:
             problems.append(
                 f"{label}: '{indicator.name}' is inactive — the collector does not "
@@ -470,47 +488,68 @@ def record_results(
 
     # Check scheduled events even when an earlier pass already found problems,
     # so one run reports every reason a release cannot be applied.
-    candidates: list[tuple[int, PublisherResult, dict[str, object], str]] = []
+    candidates: list[tuple[int, PublisherResult, dict[str, object], str, int, date]] = []
     for result, indicator, wanted, label in prepared:
         event = find_event(indicator, result.reference_period)
         if event is None:
             problems.append(f"{label}: no scheduled event for this indicator and reference period")
             continue
-        candidates.append((event.pk, result, {**wanted, "source_url": source_url}, label))
+        candidates.append(
+            (
+                event.pk,
+                result,
+                {**wanted, "source_url": source_url},
+                label,
+                indicator.pk,
+                result.reference_period,
+            )
+        )
     if problems:
         raise CollectionError(problems)
 
     def missing_event_problems(events: Mapping[int, Event]) -> list[str]:
         return [
             f"{label}: no scheduled event for this indicator and reference period"
-            for event_pk, _, _, label in candidates
+            for event_pk, _, _, label, _, _ in candidates
             if event_pk not in events
+        ]
+
+    def changed_event_problems(events: Mapping[int, Event]) -> list[str]:
+        """Reject a row that was moved to another identity after validation."""
+        return [
+            f"{label}: the scheduled event changed while collecting"
+            for event_pk, _, _, label, indicator_pk, reference_period in candidates
+            if event_pk in events
+            and (
+                events[event_pk].indicator_id != indicator_pk
+                or events[event_pk].reference_period != reference_period
+            )
         ]
 
     if dry_run:
         events = Event.objects.select_related("indicator").in_bulk(
-            [event_pk for event_pk, _, _, _ in candidates]
+            [event_pk for event_pk, _, _, _, _, _ in candidates]
         )
-        missing = missing_event_problems(events)
-        if missing:
-            raise CollectionError(missing)
+        problems = missing_event_problems(events) + changed_event_problems(events)
+        if problems:
+            raise CollectionError(problems)
         return CollectionReport(
             changes=tuple(
                 EventChange(events[event_pk], False, _diff(events[event_pk], wanted))
-                for event_pk, _, wanted, _ in candidates
+                for event_pk, _, wanted, _, _, _ in candidates
             ),
             attempts=(),
         )
 
     # Write all of it, or none of it, against events read inside the transaction.
     with transaction.atomic():
-        fresh_events = _load_events_for_write([event_pk for event_pk, _, _, _ in candidates])
-        missing = missing_event_problems(fresh_events)
-        if missing:
-            raise CollectionError(missing)
+        fresh_events = _load_events_for_write([event_pk for event_pk, _, _, _, _, _ in candidates])
+        problems = missing_event_problems(fresh_events) + changed_event_problems(fresh_events)
+        if problems:
+            raise CollectionError(problems)
         attempted_at = timezone.now()
         changes, attempts = [], []
-        for event_pk, result, wanted, _ in candidates:
+        for event_pk, result, wanted, _, _, _ in candidates:
             event = fresh_events[event_pk]
             change = EventChange(event, False, _diff(event, wanted))
             if change.changes:
@@ -537,7 +576,8 @@ def record_failure(
     source_url: str,
     parser_version: str,
     error: str,
-    next_attempt_at: datetime | None,
+    next_attempt_at: datetime | None = None,
+    next_attempt_delays: Mapping[int, timedelta | None] | None = None,
     retrieved_at: datetime | None = None,
     notes: str = "",
 ) -> list[FetchAttempt]:
@@ -546,31 +586,47 @@ def record_failure(
     Stored values are never touched: a failed fetch is not an empty result. The
     attempt is logged, and each event's state gains one failed attempt and the
     error. ``next_attempt_at`` is when to retry; None means retries have run out
-    and the event is left for the daily reconciliation sweep.
+    and the event is left for the daily reconciliation sweep. ``next_attempt_delays``
+    may instead give each event ID a delay from the actual attempt timestamp while
+    keeping one fetch's failure attempts and state updates in this same transaction.
     """
     targets = list(dict.fromkeys(events))
+    retry_delays = dict(next_attempt_delays) if next_attempt_delays is not None else None
     problems = _check_evidence(source_url, parser_version)
     if not targets:
         problems.append("no events to record")
-    if not (error or "").strip():
+    if not isinstance(error, str) or not error.strip():
         problems.append("error is required: a failed attempt must say why")
+    if retry_delays is not None:
+        if next_attempt_at is not None:
+            problems.append("use either next_attempt_at or next_attempt_delays, not both")
+        if set(retry_delays) != {event.pk for event in targets}:
+            problems.append("next_attempt_delays must contain exactly the target event IDs")
     for name, value in (("retrieved_at", retrieved_at), ("next_attempt_at", next_attempt_at)):
         if value is not None:
             timestamp_problem = _aware_datetime_problem(name, value)
             if timestamp_problem:
                 problems.append(timestamp_problem)
+    for event_pk, delay in (retry_delays or {}).items():
+        if delay is not None and (not isinstance(delay, timedelta) or delay <= timedelta(0)):
+            problems.append(f"next_attempt_delays[{event_pk}] must be a positive duration")
     if problems:
         raise CollectionError(problems)
 
     with transaction.atomic():
         attempted_at = timezone.now()
-        status = (
-            CollectionState.Status.RETRYING
-            if next_attempt_at is not None
-            else CollectionState.Status.EXHAUSTED
-        )
         attempts = []
         for event in targets:
+            if retry_delays is None:
+                event_next_attempt = next_attempt_at
+            else:
+                delay = retry_delays[event.pk]
+                event_next_attempt = attempted_at + delay if delay is not None else None
+            status = (
+                CollectionState.Status.RETRYING
+                if event_next_attempt is not None
+                else CollectionState.Status.EXHAUSTED
+            )
             # By id, so nothing gets cached on the caller's instance (see _set_state).
             attempts.append(
                 FetchAttempt.objects.create(
@@ -589,7 +645,7 @@ def record_failure(
                 event,
                 status=status,
                 attempt_count=(state.attempt_count if state is not None else 0) + 1,
-                next_attempt_at=next_attempt_at,
+                next_attempt_at=event_next_attempt,
                 last_attempt_at=attempted_at,
                 last_error=error,
             )

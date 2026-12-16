@@ -12,6 +12,9 @@ Environment variables (all optional in development, see .env.example):
     DJANGO_EMAIL_HOST_USER  SMTP username
     DJANGO_EMAIL_HOST_PASSWORD  SMTP password
     DJANGO_DEFAULT_FROM_EMAIL   Default "from" address for outbound email
+    DJANGO_COLLECTOR_RECONCILIATION_DAYS  Recent revision window (default 45 days)
+    DJANGO_COLLECTOR_RECONCILIATION_TIME  Daily Sydney time, HH:MM (default 03:00)
+    DJANGO_COLLECTOR_LOCK_PATH  Single-writer lock path (default beside the SQLite DB)
 """
 
 import os
@@ -88,8 +91,25 @@ DATABASES = {
         "ENGINE": "django.db.backends.sqlite3",
         # pathlib handles absolute DJANGO_DB_PATH values (e.g. /data/db.sqlite3 on Fly)
         "NAME": BASE_DIR / os.environ.get("DJANGO_DB_PATH", "db.sqlite3"),
+        # Single-writer SQLite: take the write lock at BEGIN so a collector/admin
+        # read-then-write transaction cannot fail on lock upgrade.
+        "OPTIONS": {
+            "timeout": 20,
+            "transaction_mode": "IMMEDIATE",
+        },
     }
 }
+
+# Result collector — local commands and the single-process foreground runner.
+COLLECTOR_RECONCILIATION_DAYS = int(os.environ.get("DJANGO_COLLECTOR_RECONCILIATION_DAYS", "45"))
+COLLECTOR_RECONCILIATION_TIME = os.environ.get("DJANGO_COLLECTOR_RECONCILIATION_TIME", "03:00")
+_database_path = Path(DATABASES["default"]["NAME"])
+COLLECTOR_LOCK_PATH = Path(
+    os.environ.get(
+        "DJANGO_COLLECTOR_LOCK_PATH",
+        _database_path.with_name(f"{_database_path.name}.collector.lock"),
+    )
+)
 
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},

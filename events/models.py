@@ -201,6 +201,22 @@ class CollectionState(models.Model):
         return f"{self.event} · {self.get_status_display()}"
 
 
+class CollectorState(models.Model):
+    """Process-wide collector bookkeeping; the engine maintains one row with pk=1."""
+
+    last_reconciliation_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="When the last complete, unfiltered daily reconciliation finished.",
+    )
+
+    def __str__(self) -> str:
+        if self.last_reconciliation_at is None:
+            return "Daily reconciliation has not completed"
+        when = timezone.localtime(self.last_reconciliation_at).strftime("%Y-%m-%d %H:%M")
+        return f"Last daily reconciliation: {when}"
+
+
 class FetchAttempt(models.Model):
     """One collector attempt against one event's publisher release. Append-only.
 
