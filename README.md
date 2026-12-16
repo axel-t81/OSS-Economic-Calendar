@@ -89,10 +89,11 @@ validates; `--dry-run` shows what would change.
 
 ## Automated result collection
 
-`refresh_results` is the publisher-independent collection engine. **No production
-publisher adapters are registered yet**, so a default installation safely reports
-no eligible work. Publisher integrations explicitly register exact indicators and
-source releases; unregistered series remain on the manual CSV path above.
+`refresh_results` collects publisher actual/previous values through explicitly
+registered ABS and RBA adapters. The [publisher support matrix](docs/publisher-support.md)
+lists every supported indicator and every ABS/RBA catalogue exclusion. Unlisted or
+excluded series remain on the manual CSV path above; the collector never guesses a
+value, derives a different basis, or uses a third-party actual.
 
 Preview or process work due now:
 
@@ -142,9 +143,11 @@ Normal output lists each updated/unchanged event and finishes with a release/eve
 summary. Failures include the source release, event IDs, attempt counts and a bounded
 diagnostic; response bodies, credentials and arbitrary exception payloads are not
 logged. Inspect `Collection state`, `Fetch attempts` and `Result revisions` in the
-Django admin for persistent diagnostics and old/new value evidence. Future adapters
-can use `events.http.HttpClient` for timeouts, request pacing, response-size limits
-and conditional requests without moving publisher parsing into the scheduler.
+Django admin for persistent diagnostics and old/new value evidence. ABS/RBA adapters
+use `events.http.HttpClient` for timeouts, request pacing, response-size limits and
+conditional requests. Their audit notes identify the exact release table, workbook
+or prior decision behind each value; failed or ambiguous parsing leaves stored values
+untouched.
 
 ## Environment variables
 
