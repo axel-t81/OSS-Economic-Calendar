@@ -415,6 +415,159 @@ class ABSDirectParsingTests(TestCase):
         with self.assertRaisesMessage(CollectionFetchError, "sentence disagree"):
             adapter.collect(family_events(abs_adapters.LABOUR_FORCE))
 
+    def test_labour_split_sum_mismatch_fails_closed(self) -> None:
+        client = fixture_http()
+        url = (
+            ROOT + "/statistics/labour/employment-and-unemployment/labour-force-australia/oct-2026"
+        )
+        client.responses[url] = client.responses[url].replace(
+            b"Full-time employment decreased by 2,900", b"Full-time employment decreased by 1,900"
+        )
+        adapter = abs_adapters.LabourForceAdapter(client=client)
+        with self.assertRaisesMessage(CollectionFetchError, "do not sum"):
+            adapter.collect(family_events(abs_adapters.LABOUR_FORCE))
+
+    def test_labour_split_sum_allows_abs_100_person_rounding(self) -> None:
+        client = fixture_http()
+        url = (
+            ROOT + "/statistics/labour/employment-and-unemployment/labour-force-australia/oct-2026"
+        )
+        client.responses[url] = client.responses[url].replace(
+            b"Full-time employment decreased by 2,900", b"Full-time employment decreased by 2,800"
+        )
+        source = abs_adapters.LabourForceAdapter(client=client).collect(
+            family_events(abs_adapters.LABOUR_FORCE)
+        )
+        by_name = {result.indicator: result for result in source.results}
+        self.assertEqual(by_name["Full-Time Employment Change"].actual, Decimal("-2.8"))
+        self.assertEqual(by_name["Part-Time Employment Change"].actual, Decimal("-40.6"))
+
+    def test_labour_rates_and_actuals_survive_unavailable_prior_release(self) -> None:
+        client = fixture_http()
+        previous_url = (
+            ROOT + "/statistics/labour/employment-and-unemployment/labour-force-australia/sep-2026"
+        )
+        del client.responses[previous_url]
+        source = abs_adapters.LabourForceAdapter(client=client).collect(
+            family_events(abs_adapters.LABOUR_FORCE)
+        )
+        by_name = {result.indicator: result for result in source.results}
+        self.assertEqual(by_name["Employment Change"].actual, Decimal("-43.5"))
+        self.assertIsNone(by_name["Employment Change"].previous)
+        self.assertEqual(by_name["Unemployment Rate"].actual, Decimal("4.9"))
+        self.assertEqual(by_name["Unemployment Rate"].previous, Decimal("4.7"))
+        self.assertEqual(by_name["Participation Rate"].previous, Decimal("66.8"))
+        self.assertIn("previous left blank", by_name["Employment Change"].evidence)
+
+    def test_labour_rates_only_do_not_fetch_prior_release(self) -> None:
+        client = fixture_http()
+        previous_url = (
+            ROOT + "/statistics/labour/employment-and-unemployment/labour-force-australia/sep-2026"
+        )
+        events = [
+            event
+            for event in family_events(abs_adapters.LABOUR_FORCE)
+            if event.indicator.name in {"Unemployment Rate", "Participation Rate"}
+        ]
+        abs_adapters.LabourForceAdapter(client=client).collect(events)
+        self.assertNotIn(previous_url, client.requested)
+
+    def test_labour_old_prior_narrative_keeps_total_previous_but_not_splits(self) -> None:
+        client = fixture_http()
+        previous_url = (
+            ROOT + "/statistics/labour/employment-and-unemployment/labour-force-australia/sep-2026"
+        )
+        old_paragraph = (
+            b"<p>In trend terms, in September 2026, employment decreased by 39,300 people "
+            b"(-0.3%) to 14,782,700 people.</p>"
+        )
+        changed = fixture("labour_force_september.html").replace(
+            (
+                b"<p>In September 2026, employment decreased by 39,300 people (-0.3%) to "
+                b"14,782,700 people in seasonally adjusted terms. Full-time employment increased "
+                b"by 34,400 to 10,232,400 people, and part-time employment decreased by 73,700 "
+                b"to 4,550,200 people.</p>"
+            ),
+            old_paragraph,
+        )
+        client.responses[previous_url] = changed
+        source = abs_adapters.LabourForceAdapter(client=client).collect(
+            family_events(abs_adapters.LABOUR_FORCE)
+        )
+        by_name = {result.indicator: result for result in source.results}
+        self.assertEqual(by_name["Employment Change"].previous, Decimal("-39.3"))
+        self.assertIsNone(by_name["Full-Time Employment Change"].previous)
+        self.assertIsNone(by_name["Part-Time Employment Change"].previous)
+        self.assertEqual(by_name["Full-Time Employment Change"].actual, Decimal("-2.9"))
+
+    def test_abs_footnote_markers_may_change_without_breaking_mappings(self) -> None:
+        client = fixture_http()
+        capex_url = (
+            ROOT + "/statistics/economy/business-indicators/"
+            "private-new-capital-expenditure-and-expected-expenditure-australia/sep-2026"
+        )
+        client.responses[capex_url] = (
+            client.responses[capex_url]
+            .replace(b"Seasonally adjusted(a)", b"Seasonally adjusted(b)")
+            .replace(b"Trend(a)", b"Trend(b)")
+        )
+        capex = abs_adapters.CapexAdapter(client=client).collect(family_events(abs_adapters.CAPEX))
+        self.assertEqual(
+            {result.indicator: result.actual for result in capex.results},
+            {
+                "Building Capital Expenditure (QoQ)": Decimal("1.7"),
+                "Plant, Machinery & Equipment Capital Expenditure (QoQ)": Decimal("23.1"),
+                "Private Capital Expenditure (QoQ)": Decimal("12.2"),
+            },
+        )
+
+        bop_url = (
+            ROOT + "/statistics/economy/international-trade/"
+            "balance-payments-and-international-investment-position-australia/sep-2026"
+        )
+        client.responses[bop_url] = client.responses[bop_url].replace(
+            b"Balance on current account (a)", b"Balance on current account (b)"
+        )
+        bop = abs_adapters.BalanceOfPaymentsAdapter(client=client).collect(
+            family_events(abs_adapters.BALANCE_OF_PAYMENTS)
+        )
+        self.assertEqual(bop.results[0].actual, Decimal("-37728"))
+
+        building_url = (
+            ROOT
+            + "/statistics/industry/building-and-construction/building-activity-australia/jun-2026"
+        )
+        client.responses[building_url] = client.responses[building_url].replace(
+            b"chain volume measures (a)", b"chain volume measures"
+        )
+        building = abs_adapters.BuildingActivityAdapter(client=client).collect(
+            family_events(abs_adapters.BUILDING_ACTIVITY)
+        )
+        self.assertEqual(building.results[0].actual, Decimal("1.1"))
+
+    def test_national_accounts_accepts_known_yoy_heading_synonym(self) -> None:
+        client = fixture_http()
+        url = (
+            ROOT + "/statistics/economy/national-accounts/"
+            "australian-national-accounts-national-income-expenditure-and-product/sep-2026"
+        )
+        client.responses[url] = client.responses[url].replace(
+            b"Through the year (%)", b"Through the year growth (%)"
+        )
+        source = abs_adapters.NationalAccountsAdapter(client=client).collect(
+            family_events(abs_adapters.NATIONAL_ACCOUNTS)
+        )
+        by_name = {result.indicator: result for result in source.results}
+        self.assertEqual(by_name["Gross Domestic Product (YoY)"].actual, Decimal("1.9"))
+        self.assertEqual(by_name["Gross Domestic Product (YoY)"].previous, Decimal("2.0"))
+
+    def test_trade_rejects_non_million_level_headers(self) -> None:
+        client = fixture_http()
+        url = ROOT + "/statistics/economy/international-trade/international-trade-goods/oct-2026"
+        client.responses[url] = client.responses[url].replace(b"($m)", b"($b)")
+        with self.assertRaisesMessage(CollectionFetchError, "unit ($m)"):
+            abs_adapters.TradeAdapter(client=client).collect(family_events(abs_adapters.TRADE))
+
 
 class ABSCollectorIntegrationTests(TestCase):
     def setUp(self) -> None:

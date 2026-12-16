@@ -77,28 +77,36 @@ _SDR_YEAR = re.compile(
     r"Over the past year, the index has (?P<direction>increased|decreased) by "
     rf"(?P<value>{_NUMERIC}) per cent in SDR terms(?=[.,;])"
 )
+_DECISION_PREFIX = r"^At its meeting today, the Board decided to "
 _DECISION_PATTERNS = (
     (
         "unchanged",
         re.compile(
-            r"^At its meeting today, the Board decided to leave the cash rate(?: target)? "
-            rf"unchanged at (?P<target>{_NUMERIC}) per cent\.$"
+            _DECISION_PREFIX + r"(?:leave (?:the )?cash rate(?: target)? unchanged"
+            r"|maintain (?:the )?cash rate(?: target)?)"
+            rf" at (?P<target>{_NUMERIC}) per cent\b"
         ),
     ),
     (
         "increase",
         re.compile(
-            r"^At its meeting today, the Board decided to increase the cash rate target by "
-            rf"(?P<change>{_NUMERIC}) basis points to (?P<target>{_NUMERIC}) per cent\.$"
+            _DECISION_PREFIX + r"(?:increase|raise) (?:the )?cash rate(?: target)?"
+            rf"(?: by (?P<change>{_NUMERIC}) basis points?)?"
+            rf" to (?P<target>{_NUMERIC}) per cent\b"
         ),
     ),
     (
         "lower",
         re.compile(
-            r"^At its meeting today, the Board decided to lower the cash rate target by "
-            rf"(?P<change>{_NUMERIC}) basis points to (?P<target>{_NUMERIC}) per cent\.$"
+            _DECISION_PREFIX + r"(?:lower|reduce|cut) (?:the )?cash rate(?: target)?"
+            rf"(?: by (?P<change>{_NUMERIC}) basis points?)?"
+            rf" to (?P<target>{_NUMERIC}) per cent\b"
         ),
     ),
+)
+_ES_BALANCE_SUFFIX = re.compile(
+    r"^ and (?:the )?(?:interest rate(?: paid)?|rate paid) on Exchange Settlement balances\b"
+    r".*\.$"
 )
 
 
@@ -227,30 +235,43 @@ class FinancialAggregatesAdapter(_RBAAdapter):
 
         previous_yoy: Decimal | None = None
         previous_url: str | None = None
+        previous_note = "no prior reference-month release is indexed; previous left blank"
         if any(event.indicator.name == PRIVATE_CREDIT_YOY for event in events):
             previous_period = shift_month(period, -1)
-            previous_index = index
-            previous_index_url = index_url
-            if previous_period.year != period.year:
-                previous_index_url = f"{self.source_url}{previous_period.year}/"
-                previous_index, previous_index_response = self._html(previous_index_url)
-                responses.append(previous_index_response)
-            previous_url = self._release_url(
-                previous_index_url,
-                previous_index,
-                _month_label(previous_period),
-                "/statistics/frequency/fin-agg/",
-                required=False,
-            )
-            if previous_url is not None:
-                previous_page, previous_response = self._html(previous_url)
-                responses.append(previous_response)
-                self._validate_heading(
-                    previous_page, f"Financial Aggregates {_month_label(previous_period)}"
+            try:
+                previous_index = index
+                previous_index_url = index_url
+                if previous_period.year != period.year:
+                    previous_index_url = f"{self.source_url}{previous_period.year}/"
+                    previous_index, previous_index_response = self._html(previous_index_url)
+                    responses.append(previous_index_response)
+                previous_url = self._release_url(
+                    previous_index_url,
+                    previous_index,
+                    _month_label(previous_period),
+                    "/statistics/frequency/fin-agg/",
+                    required=False,
                 )
-                previous_yoy = _read_credit_table(previous_page, previous_period)[
-                    "Total credit"
-                ].year_ended
+                if previous_url is not None:
+                    previous_page, previous_response = self._html(previous_url)
+                    responses.append(previous_response)
+                    self._validate_heading(
+                        previous_page, f"Financial Aggregates {_month_label(previous_period)}"
+                    )
+                    previous_yoy = _read_credit_table(previous_page, previous_period)[
+                        "Total credit"
+                    ].year_ended
+            except CollectionFetchError as exc:
+                previous_yoy = None
+                previous_note = (
+                    f"prior release {previous_url or previous_index_url} unavailable ({exc}); "
+                    "previous left blank"
+                )
+            else:
+                if previous_url is not None:
+                    previous_note = (
+                        f"prior release {previous_url}, current-period Year-ended column"
+                    )
 
         results = []
         for event in events:
@@ -280,11 +301,7 @@ class FinancialAggregatesAdapter(_RBAAdapter):
                 actual = rows[row_label].year_ended
                 previous = previous_yoy
                 evidence_detail = f"Year-ended {_short_month_label(period)}"
-                previous_detail = (
-                    f"prior release {previous_url}, current-period Year-ended column"
-                    if previous_url
-                    else "no prior reference-month release is indexed; previous left blank"
-                )
+                previous_detail = previous_note
             results.append(
                 PublisherResult(
                     event.indicator,
@@ -338,32 +355,42 @@ class CommodityPricesAdapter(_RBAAdapter):
         previous_period = shift_month(period, -1)
         previous_index = index
         previous_index_url = index_url
-        if previous_period.year != period.year:
-            previous_index_url = f"{self.source_url}{previous_period.year}/"
-            previous_index, previous_index_response = self._html(previous_index_url)
-            responses.append(previous_index_response)
-        previous_url = self._release_url(
-            previous_index_url,
-            previous_index,
-            _month_label(previous_period),
-            "/statistics/frequency/commodity-prices/",
-            required=False,
-        )
+        previous_url = None
         previous = None
-        if previous_url is not None:
-            previous_page, previous_response = self._html(previous_url)
-            responses.append(previous_response)
-            self._validate_heading(
-                previous_page, f"Index of Commodity Prices {_month_label(previous_period)}"
+        previous_note = "No prior reference-month release is indexed; previous left blank."
+        try:
+            if previous_period.year != period.year:
+                previous_index_url = f"{self.source_url}{previous_period.year}/"
+                previous_index, previous_index_response = self._html(previous_index_url)
+                responses.append(previous_index_response)
+            previous_url = self._release_url(
+                previous_index_url,
+                previous_index,
+                _month_label(previous_period),
+                "/statistics/frequency/commodity-prices/",
+                required=False,
             )
-            previous = _read_sdr_year(previous_page)
+            if previous_url is not None:
+                previous_page, previous_response = self._html(previous_url)
+                responses.append(previous_response)
+                self._validate_heading(
+                    previous_page, f"Index of Commodity Prices {_month_label(previous_period)}"
+                )
+                previous = _read_sdr_year(previous_page)
+        except CollectionFetchError as exc:
+            previous = None
+            previous_note = (
+                f"Previous release {previous_url or previous_index_url} unavailable ({exc}); "
+                "previous left blank."
+            )
+        else:
+            if previous_url is not None:
+                previous_note = (
+                    f"Previous release: {previous_url}; its headline annual SDR sentence."
+                )
 
         event = events[0]
-        previous_evidence = (
-            f"Previous release: {previous_url}; its headline annual SDR sentence."
-            if previous_url
-            else "No prior reference-month release is indexed; previous left blank."
-        )
+        previous_evidence = previous_note
         return SourceResult(
             [
                 PublisherResult(
@@ -420,40 +447,42 @@ class CashRateAdapter(_RBAAdapter):
             raise CollectionFetchError("cash-rate statement date does not match its index entry")
         decision = _read_decision(page)
 
-        previous: Decimal | None = decision.target if decision.action == "unchanged" else None
-        previous_url: str | None = None
-        if decision.action != "unchanged":
-            previous_link, previous_responses = self._previous_decision(
+        previous: Decimal | None = None
+        if decision.action == "unchanged":
+            previous = decision.target
+            previous_evidence = "the same statement explicitly leaves the target unchanged"
+        else:
+            previous_link, previous_responses, previous_note = self._previous_decision(
                 links, current_link, release_date
             )
             responses.extend(previous_responses)
-            if previous_link is not None:
-                previous_url = previous_link.url
-                previous_page, previous_response = self._html(previous_url)
-                responses.append(previous_response)
-                self._validate_heading(previous_page, f"Media Release {previous_link.title}")
-                if self._page_date(previous_page) != previous_link.published:
-                    raise CollectionFetchError("previous cash-rate statement date does not match")
-                previous_decision = _read_decision(previous_page)
-                previous = previous_decision.target
-                assert decision.change is not None
-                adjustment = decision.change / Decimal(100)
-                expected = (
-                    previous + adjustment
-                    if decision.action == "increase"
-                    else previous - adjustment
+            if previous_link is None:
+                previous_evidence = (
+                    f"{previous_note or 'no preceding publisher decision is indexed'}; "
+                    "previous left blank"
                 )
-                if decision.target != expected:
-                    raise CollectionFetchError(
-                        "cash-rate change does not reconcile with the preceding publisher decision"
+            else:
+                previous_url = previous_link.url
+                try:
+                    previous_page, previous_response = self._html(previous_url)
+                    responses.append(previous_response)
+                    self._validate_heading(previous_page, f"Media Release {previous_link.title}")
+                    if self._page_date(previous_page) != previous_link.published:
+                        raise CollectionFetchError(
+                            "previous cash-rate statement date does not match"
+                        )
+                    previous_decision = _read_decision(previous_page)
+                except CollectionFetchError as exc:
+                    previous = None
+                    previous_evidence = (
+                        f"preceding publisher decision {previous_url} unavailable ({exc}); "
+                        "previous left blank"
                     )
+                else:
+                    previous = previous_decision.target
+                    self._check_transition(decision, previous)
+                    previous_evidence = f"preceding publisher decision: {previous_url}"
 
-        if decision.action == "unchanged":
-            previous_evidence = "the same statement explicitly leaves the target unchanged"
-        elif previous_url:
-            previous_evidence = f"preceding publisher decision: {previous_url}"
-        else:
-            previous_evidence = "no preceding publisher decision is indexed; previous left blank"
         return SourceResult(
             [
                 PublisherResult(
@@ -472,15 +501,36 @@ class CashRateAdapter(_RBAAdapter):
             self.parser_version,
             notes=(
                 "The target is parsed from the Board's primary decision sentence. Changed targets "
-                "use the preceding publisher decision for previous and validate the printed "
-                "basis-point change; unchanged statements supply actual and previous directly."
+                "use the preceding publisher decision for previous and validate any printed "
+                "basis-point change; unchanged statements supply actual and previous directly. "
+                "Unavailable preceding evidence leaves previous blank."
             ),
         )
+
+    @staticmethod
+    def _check_transition(decision: _Decision, previous: Decimal) -> None:
+        if decision.action == "increase":
+            if decision.target <= previous:
+                raise CollectionFetchError(
+                    "cash-rate increase does not move above the preceding publisher target"
+                )
+        elif decision.action == "lower":
+            if decision.target >= previous:
+                raise CollectionFetchError(
+                    "cash-rate reduction does not move below the preceding publisher target"
+                )
+        if decision.change is not None:
+            implied_change = abs(decision.target - previous) * Decimal(100)
+            if decision.change != implied_change:
+                raise CollectionFetchError(
+                    "cash-rate change does not reconcile with the preceding publisher decision"
+                )
 
     def _decision_links(
         self, index_url: str, index: BeautifulSoup, year: int
     ) -> list[_DecisionLink]:
         links = []
+        seen_urls = set()
         for anchor in index.find_all("a", href=True):
             title = text(anchor.get_text(" "))
             if title not in _DECISION_TITLES:
@@ -501,6 +551,9 @@ class CashRateAdapter(_RBAAdapter):
                 raise CollectionFetchError(
                     "monetary-policy decision link is not a media-release article"
                 )
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
             links.append(_DecisionLink(title, url, published))
         return links
 
@@ -509,22 +562,36 @@ class CashRateAdapter(_RBAAdapter):
         current_year_links: Sequence[_DecisionLink],
         current: _DecisionLink,
         release_date: date,
-    ) -> tuple[_DecisionLink | None, list[HttpResponse]]:
+    ) -> tuple[_DecisionLink | None, list[HttpResponse], str]:
         earlier = [link for link in current_year_links if link.published < current.published]
         if earlier:
-            return max(earlier, key=lambda link: link.published), []
+            return max(earlier, key=lambda link: link.published), [], ""
         index_url = f"{self.source_url}{release_date.year - 1}/"
-        index, response = self._html(index_url)
-        links = self._decision_links(index_url, index, release_date.year - 1)
+        try:
+            index, response = self._html(index_url)
+            links = self._decision_links(index_url, index, release_date.year - 1)
+        except CollectionFetchError as exc:
+            return None, [], f"prior-year decision index unavailable ({exc})"
         earlier = [link for link in links if link.published < current.published]
-        return (max(earlier, key=lambda link: link.published) if earlier else None), [response]
+        if not earlier:
+            return None, [response], "no preceding publisher decision is indexed"
+        return max(earlier, key=lambda link: link.published), [response], ""
 
 
 def _single_period(events: Sequence[Event], supported: frozenset[str]) -> date:
     if not events:
         raise CollectionFetchError("publisher adapter received no events")
-    if any(event.indicator.name not in supported for event in events):
-        raise CollectionFetchError("publisher adapter received an unsupported indicator")
+    identities = set()
+    for event in events:
+        name = event.indicator.name
+        if name not in supported:
+            raise CollectionFetchError("publisher adapter received an unsupported indicator")
+        identity = (name, event.reference_period)
+        if identity in identities:
+            raise CollectionFetchError(
+                f"duplicate requested result for {name} · {event.reference_period}"
+            )
+        identities.add(identity)
     periods = {event.reference_period for event in events}
     if len(periods) != 1:
         raise CollectionFetchError("publisher adapter received mixed reference periods")
@@ -625,19 +692,36 @@ def _read_sdr_year(page: BeautifulSoup) -> Decimal:
 
 def _read_decision(page: BeautifulSoup) -> _Decision:
     matches = []
+    prefix = "At its meeting today, the Board decided to"
     for paragraph in page.find_all("p"):
         paragraph_text = text(paragraph.get_text(" "))
+        if not paragraph_text.startswith(prefix):
+            continue
         for action, pattern in _DECISION_PATTERNS:
-            match = pattern.fullmatch(paragraph_text)
-            if match:
-                matches.append((action, match))
+            match = pattern.match(paragraph_text)
+            if match is None:
+                continue
+            rest = paragraph_text[match.end() :]
+            if rest and not rest.startswith(".") and not _ES_BALANCE_SUFFIX.fullmatch(rest):
+                raise CollectionFetchError(
+                    "unrecognised clause after the primary cash-rate-target decision"
+                )
+            matches.append((action, match))
+            break
+        else:
+            raise CollectionFetchError(
+                "unrecognised primary Board cash-rate-target decision wording"
+            )
     if len(matches) != 1:
         raise CollectionFetchError("expected one primary Board cash-rate-target decision sentence")
     action, match = matches[0]
     target = number(match.group("target"), context="cash rate target")
+    if target < 0:
+        raise CollectionFetchError("cash rate target must not be negative")
+    raw_change = match.groupdict().get("change") if action != "unchanged" else None
     change = (
-        number(match.group("change"), context="cash rate basis-point change")
-        if action != "unchanged"
+        number(raw_change, context="cash rate basis-point change")
+        if raw_change is not None
         else None
     )
     if change is not None and change <= 0:

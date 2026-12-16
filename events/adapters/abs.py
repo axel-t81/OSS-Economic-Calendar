@@ -253,7 +253,6 @@ class SeriesSpec:
 class WorkbookRule:
     series: SeriesSpec
     places: int = 1
-    difference: bool = False
 
 
 def _series(
@@ -261,67 +260,6 @@ def _series(
 ) -> SeriesSpec:
     return SeriesSpec(label, basis, unit, data_type, frequency, month, sid)
 
-
-_LF_RULES = {
-    "Employment Change": WorkbookRule(
-        _series(
-            "Employed total ;  Persons ;",
-            "Seasonally Adjusted",
-            "000",
-            "STOCK",
-            "Month",
-            1,
-            "A84423043C",
-        ),
-        difference=True,
-    ),
-    "Full-Time Employment Change": WorkbookRule(
-        _series(
-            "> Employed full-time ;  Persons ;",
-            "Seasonally Adjusted",
-            "000",
-            "STOCK",
-            "Month",
-            1,
-            "A84423041X",
-        ),
-        difference=True,
-    ),
-    "Part-Time Employment Change": WorkbookRule(
-        _series(
-            "> Employed part-time ;  Persons ;",
-            "Seasonally Adjusted",
-            "000",
-            "STOCK",
-            "Month",
-            1,
-            "A84423042A",
-        ),
-        difference=True,
-    ),
-    "Unemployment Rate": WorkbookRule(
-        _series(
-            "Unemployment rate ;  Persons ;",
-            "Seasonally Adjusted",
-            "Percent",
-            "PERCENT",
-            "Month",
-            1,
-            "A84423050A",
-        )
-    ),
-    "Participation Rate": WorkbookRule(
-        _series(
-            "Participation rate ;  Persons ;",
-            "Seasonally Adjusted",
-            "Percent",
-            "PERCENT",
-            "Month",
-            1,
-            "A84423051C",
-        )
-    ),
-}
 
 _CPI_MONTHLY_RULES = {
     "Consumer Price Index (MoM)": WorkbookRule(
@@ -501,7 +439,10 @@ class _ABSAdapter:
         links = []
         for anchor in page.find_all("a", href=True):
             # Ignore unrelated external navigation before publisher-host validation.
-            href_path = urlsplit(anchor["href"]).path
+            try:
+                href_path = urlsplit(anchor["href"]).path
+            except ValueError:
+                continue
             if href_path.rpartition("/")[2] != filename:
                 continue
             url = self.publisher.url(page_url, anchor["href"])
@@ -518,6 +459,7 @@ class _ABSAdapter:
             raise CollectionFetchError(f"expected one discovered ABS download link for {filename}")
         url = links[0]
         response = self.publisher.get(url)
+        workbook = None
         try:
             workbook = openpyxl.load_workbook(
                 io.BytesIO(response.body), read_only=True, data_only=True
@@ -525,13 +467,15 @@ class _ABSAdapter:
             if "Data1" not in workbook.sheetnames:
                 raise CollectionFetchError(f"ABS workbook {filename} has no Data1 sheet")
             rows = list(workbook["Data1"].iter_rows(values_only=True))
-            workbook.close()
         except CollectionFetchError:
             raise
         except Exception as exc:
             raise CollectionFetchError(
                 f"ABS download {filename} is not a readable XLSX workbook"
             ) from exc
+        finally:
+            if workbook is not None:
+                workbook.close()
         if len(rows) < 11:
             raise CollectionFetchError(f"ABS workbook {filename} has an incomplete Data1 sheet")
         return rows, response, url
@@ -555,9 +499,20 @@ def _series_column(rows: list[tuple], spec: SeriesSpec) -> int:
     for column, value in enumerate(rows[0]):
         if text(value) != text(spec.label):
             continue
-        if all(
-            column < len(rows[row]) and rows[row][column] == expected for row, expected in metadata
-        ):
+        matched = True
+        for row_index, expected in metadata:
+            if column >= len(rows[row_index]):
+                matched = False
+                break
+            actual = rows[row_index][column]
+            if isinstance(expected, str):
+                same = text(actual) == text(expected)
+            else:
+                same = actual == expected
+            if not same:
+                matched = False
+                break
+        if matched:
             matches.append(column)
     if len(matches) != 1:
         raise CollectionFetchError(
@@ -602,38 +557,9 @@ def _direct_workbook_pair(
     return _rounded(actual, rule.places), _rounded(prior, rule.places)
 
 
-def _difference_workbook_pair(
-    rows: list[tuple], rule: WorkbookRule, current: date, previous: date
-) -> tuple[Decimal, Decimal]:
-    two_back = shift_month(previous, -3 if rule.series.frequency == "Quarter" else -1)
-    actual, prior, earlier = _workbook_observations(
-        rows, rule.series, (current, previous, two_back)
-    )
-    return (
-        _rounded(actual - prior, rule.places),
-        _rounded(prior - earlier, rule.places),
-    )
-
-
-def _annual_index_pair(
-    rows: list[tuple], spec: SeriesSpec, current: date, previous: date
-) -> tuple[Decimal, Decimal]:
-    periods = (current, previous, shift_month(current, -12), shift_month(previous, -12))
-    current_value, previous_value, current_year_ago, previous_year_ago = _workbook_observations(
-        rows, spec, periods
-    )
-    return (
-        _rounded(
-            _growth(current_value, current_year_ago, context="quarterly CPI annual change"), 1
-        ),
-        _rounded(
-            _growth(previous_value, previous_year_ago, context="prior quarterly CPI annual change"),
-            1,
-        ),
-    )
-
-
-def _result(event: Event, pair: tuple[Decimal, Decimal], evidence: str) -> PublisherResult:
+def _result(
+    event: Event, pair: tuple[Decimal | None, Decimal | None], evidence: str
+) -> PublisherResult:
     return PublisherResult(
         indicator=event.indicator.name,
         reference_period=event.reference_period,
@@ -654,12 +580,8 @@ class SingleWorkbookAdapter(_ABSAdapter):
         for event in events:
             rule = self.rules[event.indicator.name]
             previous = _previous_period(event, period)
-            if rule.difference:
-                pair = _difference_workbook_pair(rows, rule, period, previous)
-                operation = "difference of adjacent published levels"
-            else:
-                pair = _direct_workbook_pair(rows, rule, period, previous)
-                operation = "direct published series"
+            pair = _direct_workbook_pair(rows, rule, period, previous)
+            operation = "direct published series"
             evidence = (
                 f"{download_url} — Data1 {rule.series.series_id}; {rule.series.basis}; "
                 f"{rule.series.unit}; {operation}"
@@ -668,34 +590,52 @@ class SingleWorkbookAdapter(_ABSAdapter):
         return results, [response]
 
 
+@dataclass(frozen=True)
+class _EmploymentChanges:
+    total: Decimal
+    full_time: Decimal | None = None
+    part_time: Decimal | None = None
+    narrative_matched: bool = False
+
+
 class LabourForceAdapter(_ABSAdapter):
     spec = ABS_RELEASE_SPECS[LABOUR_FORCE]
     source_release = LABOUR_FORCE
-    parser_version = "abs-labour-force-html-v1"
+    parser_version = "abs-labour-force-html-v2"
+    _EMPLOYMENT_NAMES = {
+        "Employment Change",
+        "Full-Time Employment Change",
+        "Part-Time Employment Change",
+    }
 
     @staticmethod
-    def _employment_changes(page: BeautifulSoup, period: date) -> dict[str, Decimal]:
+    def _employment_changes(page: BeautifulSoup, period: date) -> _EmploymentChanges:
         caption = "Key statistics - Seasonally adjusted"
         table = _table(page, caption)
         _period_header(table, period)
         _period_header(table, shift_month(period, -1))
         row, label_index = _row(table, "Employed people")
+        header = table.find_all("tr")
+        if not header:
+            raise CollectionFetchError("Labour Force key statistics table has no header")
         columns = [
-            index
-            for index, value in enumerate(_cells(table.find_all("tr")[0]))
-            if value == "Monthly change"
+            index for index, value in enumerate(_cells(header[0])) if value == "Monthly change"
         ]
         if len(columns) != 1:
             raise CollectionFetchError("expected one Labour Force Monthly change column")
         total = _at(row, label_index + columns[0], "Employed people monthly change") / Decimal(1000)
         month = period.strftime("%B")
-        paragraphs = []
-        for paragraph in page.find_all("p"):
-            value = text(paragraph.get_text(" "))
-            if value.startswith(f"In {month} {period.year}, employment ") and all(
-                term in value for term in ("Full-time employment", "part-time employment")
-            ):
-                paragraphs.append(value)
+        paragraphs = [
+            value
+            for paragraph in page.find_all("p")
+            if (value := text(paragraph.get_text(" "))).startswith(
+                f"In {month} {period.year}, employment "
+            )
+        ]
+        if not paragraphs:
+            # Older releases did not publish the split narrative on this page.
+            # The key table still carries the unambiguous seasonally adjusted total.
+            return _EmploymentChanges(total)
         if len(paragraphs) != 1:
             raise CollectionFetchError(
                 "expected one direct Labour Force employment-change sentence"
@@ -708,7 +648,9 @@ class LabourForceAdapter(_ABSAdapter):
             paragraphs[0],
         )
         if match is None:
-            raise CollectionFetchError("Labour Force employment-change wording was not recognised")
+            # Keep the directly published key-table total; split values stay
+            # unavailable so a requested full-time/part-time result fails closed.
+            return _EmploymentChanges(total)
 
         def signed(direction: str, raw: str, label: str) -> Decimal:
             value = number(raw, context=label) / Decimal(1000)
@@ -717,33 +659,89 @@ class LabourForceAdapter(_ABSAdapter):
         sentence_total = signed(match.group(1), match.group(2), "employment sentence")
         if sentence_total != total:
             raise CollectionFetchError("Labour Force key change and employment sentence disagree")
-        return {
-            "Employment Change": total,
-            "Full-Time Employment Change": signed(
-                match.group(3), match.group(4), "full-time employment sentence"
-            ),
-            "Part-Time Employment Change": signed(
-                match.group(5), match.group(6), "part-time employment sentence"
-            ),
-        }
+        full_time = signed(match.group(3), match.group(4), "full-time employment sentence")
+        part_time = signed(match.group(5), match.group(6), "part-time employment sentence")
+        if abs(full_time + part_time - total) > Decimal("0.1"):
+            raise CollectionFetchError(
+                "Labour Force full-time and part-time changes do not sum to employment change"
+            )
+        return _EmploymentChanges(total, full_time, part_time, narrative_matched=True)
 
     def _parse(self, page, url, period, events):
         responses = []
-        current_changes = self._employment_changes(page, period)
+        current = None
+        requested_employment = {
+            event.indicator.name
+            for event in events
+            if event.indicator.name in self._EMPLOYMENT_NAMES
+        }
+        if requested_employment:
+            current = self._employment_changes(page, period)
+            if {
+                "Full-Time Employment Change",
+                "Part-Time Employment Change",
+            } & requested_employment and None in (current.full_time, current.part_time):
+                raise CollectionFetchError(
+                    "Labour Force page does not expose full-time/part-time changes"
+                )
+
         previous_url = self._release_url(shift_month(period, -1))
-        previous_page, previous_response = self.publisher.html(previous_url)
-        self._validate_page(previous_page, shift_month(period, -1))
-        responses.append(previous_response)
-        previous_changes = self._employment_changes(previous_page, shift_month(period, -1))
+        previous = None
+        previous_error = None
+        if requested_employment:
+            try:
+                previous_page, previous_response = self.publisher.html(previous_url)
+                responses.append(previous_response)
+                self._validate_page(previous_page, shift_month(period, -1))
+                previous = self._employment_changes(previous_page, shift_month(period, -1))
+            except CollectionFetchError as exc:
+                previous_error = str(exc)
+
         results = []
         for event in events:
             name = event.indicator.name
-            if name in current_changes:
-                pair = current_changes[name], previous_changes[name]
+            if name in self._EMPLOYMENT_NAMES:
+                assert current is not None
+                actual = {
+                    "Employment Change": current.total,
+                    "Full-Time Employment Change": current.full_time,
+                    "Part-Time Employment Change": current.part_time,
+                }[name]
+                if actual is None:
+                    raise CollectionFetchError(f"Labour Force page does not expose '{name}'")
+                previous_value = None
+                if previous is not None:
+                    previous_value = {
+                        "Employment Change": previous.total,
+                        "Full-Time Employment Change": previous.full_time,
+                        "Part-Time Employment Change": previous.part_time,
+                    }[name]
+                if previous is None:
+                    previous_evidence = (
+                        f"prior release {previous_url} unavailable ({previous_error}); "
+                        "previous left blank"
+                    )
+                elif previous_value is None:
+                    previous_evidence = (
+                        f"prior release {previous_url} did not print this split; "
+                        "previous left blank"
+                    )
+                else:
+                    previous_evidence = (
+                        f"prior release {previous_url}; prior month as first published"
+                    )
+                current_evidence = (
+                    f"{url} — Key statistics - Seasonally adjusted monthly change"
+                    + (
+                        " cross-checked to direct signed narrative"
+                        if current.narrative_matched
+                        else ""
+                    )
+                )
+                pair = actual, previous_value
                 evidence = (
-                    f"{url} and {previous_url} — direct signed seasonally adjusted changes; "
-                    "persons converted explicitly to 000; previous is prior month as first "
-                    "published"
+                    f"{current_evidence}; persons converted explicitly to 000. "
+                    f"Previous: {previous_evidence}."
                 )
             else:
                 pair = _key_pair(
@@ -815,13 +813,44 @@ class CPIAdapter(_ABSAdapter):
 
 # ---- Exact HTML table primitives -------------------------------------------------
 
+_FOOTNOTE = re.compile(r"\s*\([a-z]\)", re.IGNORECASE)
 
-def _table(page: BeautifulSoup, caption: str) -> Tag:
-    matches = [
+
+def _strip_footnotes(value: object) -> str:
+    """Normalize a publisher label while ignoring ABS footnote markers like '(a)'."""
+    return text(_FOOTNOTE.sub("", text(value)))
+
+
+def _table(page: BeautifulSoup, caption: str, *, required_row: str | None = None) -> Tag:
+    tables = page.find_all("table")
+    exact = [
         table
-        for table in page.find_all("table")
+        for table in tables
         if table.find("caption") and text(table.find("caption").get_text(" ")) == caption
     ]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        raise CollectionFetchError(f"expected one ABS table captioned '{caption}'")
+    # ABS can change footnote markers. Prefer exact matches above so a table
+    # without a footnote marker cannot shadow the intended captioned table.
+    wanted = _strip_footnotes(caption)
+    matches = [
+        table
+        for table in tables
+        if table.find("caption") and _strip_footnotes(table.find("caption").get_text(" ")) == wanted
+    ]
+    if len(matches) > 1 and required_row is not None:
+        wanted_row = _strip_footnotes(required_row)
+        matches = [
+            table
+            for table in matches
+            if any(
+                _strip_footnotes(cell.get_text(" ")) == wanted_row
+                for row in table.find_all("tr")
+                for cell in row.find_all(["th", "td"], recursive=False)
+            )
+        ]
     if len(matches) != 1:
         raise CollectionFetchError(f"expected one ABS table captioned '{caption}'")
     return matches[0]
@@ -832,11 +861,21 @@ def _cells(row: Tag) -> list[str]:
 
 
 def _row(table: Tag, label: str) -> tuple[list[str], int]:
-    matches = []
-    for row in table.find_all("tr"):
-        cells = _cells(row)
+    rows = [(_cells(row), row) for row in table.find_all("tr")]
+    exact = []
+    for cells, _row_tag in rows:
         for index, value in enumerate(cells):
             if value == label:
+                exact.append((cells, index))
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        raise CollectionFetchError(f"expected one ABS row labelled '{label}'")
+    wanted = _strip_footnotes(label)
+    matches = []
+    for cells, _row_tag in rows:
+        for index, value in enumerate(cells):
+            if _strip_footnotes(value) == wanted:
                 matches.append((cells, index))
     if len(matches) != 1:
         raise CollectionFetchError(f"expected one ABS row labelled '{label}'")
@@ -847,14 +886,25 @@ def _scoped_row(table: Tag, label: str, *, section: str, end_section: str) -> tu
     """Read a repeated key label only inside an explicit seasonal-basis section."""
     rows = table.find_all("tr")
     cells = [_cells(row) for row in rows]
-    starts = [index for index, row in enumerate(cells) if section in row]
-    ends = [index for index, row in enumerate(cells) if end_section in row]
+    wanted_section = _strip_footnotes(section)
+    wanted_end = _strip_footnotes(end_section)
+    starts = [
+        index
+        for index, row in enumerate(cells)
+        if any(_strip_footnotes(value) == wanted_section for value in row)
+    ]
+    ends = [
+        index
+        for index, row in enumerate(cells)
+        if any(_strip_footnotes(value) == wanted_end for value in row)
+    ]
     if len(starts) != 1 or len(ends) != 1 or ends[0] <= starts[0]:
         raise CollectionFetchError(f"ABS table has no unambiguous '{section}' section")
+    wanted_label = _strip_footnotes(label)
     matches = []
     for row in cells[starts[0] + 1 : ends[0]]:
         for index, value in enumerate(row):
-            if value == label:
+            if _strip_footnotes(value) == wanted_label:
                 matches.append((row, index))
     if len(matches) != 1:
         raise CollectionFetchError(f"expected one ABS row labelled '{label}' within '{section}'")
@@ -878,15 +928,19 @@ def _header_period(value: object) -> date | None:
     return _parse_period(without_units)
 
 
-def _period_header(table: Tag, period: date) -> int:
+def _period_header(table: Tag, period: date, *, unit: str | None = None) -> int:
     rows = table.find_all("tr")
     if not rows:
         raise CollectionFetchError("ABS table has no header row")
+    header = _cells(rows[0])
     matches = [
-        index for index, value in enumerate(_cells(rows[0])) if _header_period(value) == period
+        index
+        for index, value in enumerate(header)
+        if _header_period(value) == period and (unit is None or f"({unit})" in text(value))
     ]
     if len(matches) != 1:
-        raise CollectionFetchError(f"expected one ABS column for {period}")
+        suffix = f" with unit ({unit})" if unit is not None else ""
+        raise CollectionFetchError(f"expected one ABS column for {period}{suffix}")
     return matches[0]
 
 
@@ -914,13 +968,19 @@ def _at(row: list[str], index: int, context: str) -> Decimal:
     return number(row[index], context=context)
 
 
-def _time_series_observations(table: Tag, column: str, periods: Sequence[date]) -> list[Decimal]:
+def _time_series_observations(
+    table: Tag, column: str | Sequence[str], periods: Sequence[date]
+) -> list[Decimal]:
     header_rows = table.find_all("tr")
     if not header_rows:
         raise CollectionFetchError("ABS time series has no header")
-    columns = [index for index, value in enumerate(_cells(header_rows[0])) if value == column]
+    aliases = {text(alias) for alias in ((column,) if isinstance(column, str) else column)}
+    columns = [
+        index for index, value in enumerate(_cells(header_rows[0])) if text(value) in aliases
+    ]
     if len(columns) != 1:
-        raise CollectionFetchError(f"expected one ABS time-series column '{column}'")
+        label = next(iter(aliases)) if len(aliases) == 1 else " / ".join(sorted(aliases))
+        raise CollectionFetchError(f"expected one ABS time-series column '{label}'")
     index = columns[0]
     values = {}
     for row in header_rows[1:]:
@@ -939,7 +999,11 @@ def _time_series_observations(table: Tag, column: str, periods: Sequence[date]) 
 
 
 def _time_series_pair(
-    page: BeautifulSoup, caption: str, column: str, current: date, previous: date
+    page: BeautifulSoup,
+    caption: str,
+    column: str | Sequence[str],
+    current: date,
+    previous: date,
 ) -> tuple[Decimal, Decimal]:
     table = _table(page, caption)
     actual, prior = _time_series_observations(table, column, (current, previous))
@@ -956,7 +1020,7 @@ def _current_change(
     section: str | None = None,
     end_section: str | None = None,
 ) -> Decimal:
-    table = _table(page, caption)
+    table = _table(page, caption, required_row=label)
     column = _range_header(table, previous, current)
     header = _cells(table.find_all("tr")[0])[column]
     if "%" not in header:
@@ -1019,11 +1083,17 @@ def _checked_growth(
 
 
 def _key_pair(
-    page: BeautifulSoup, caption: str, label: str, current: date, previous: date
+    page: BeautifulSoup,
+    caption: str,
+    label: str,
+    current: date,
+    previous: date,
+    *,
+    unit: str | None = None,
 ) -> tuple[Decimal, Decimal]:
-    table = _table(page, caption)
-    current_column = _period_header(table, current)
-    previous_column = _period_header(table, previous)
+    table = _table(page, caption, required_row=label)
+    current_column = _period_header(table, current, unit=unit)
+    previous_column = _period_header(table, previous, unit=unit)
     row, label_index = _row(table, label)
     return (
         _at(row, label_index + current_column, f"{caption} · {label} · current"),
@@ -1034,7 +1104,7 @@ def _key_pair(
 def _change_history_pair(
     page: BeautifulSoup, caption: str, label: str, current: date, previous: date
 ) -> tuple[Decimal, Decimal]:
-    table = _table(page, caption)
+    table = _table(page, caption, required_row=label)
     current_column = _range_header(table, previous, current)
     two_back = shift_month(previous, -3 if (current.month - previous.month) % 12 == 3 else -1)
     previous_column = _range_header(table, two_back, previous)
@@ -1103,8 +1173,8 @@ class CapexAdapter(_ABSAdapter):
                 "Seasonally adjusted ($m)",
                 period,
                 previous,
-                key_section="Seasonally adjusted(a)",
-                key_end_section="Trend(a)",
+                key_section="Seasonally adjusted",
+                key_end_section="Trend",
             )
             results.append(
                 _result(
@@ -1225,7 +1295,9 @@ class NationalAccountsAdapter(_ABSAdapter):
             name = event.indicator.name
             if name in {"Gross Domestic Product (QoQ)", "Gross Domestic Product (YoY)"}:
                 column = (
-                    "Quarterly growth (%)" if name.endswith("(QoQ)") else "Through the year (%)"
+                    "Quarterly growth (%)"
+                    if name.endswith("(QoQ)")
+                    else ("Through the year (%)", "Through the year growth (%)")
                 )
                 pair = _time_series_pair(
                     page,
@@ -1234,7 +1306,12 @@ class NationalAccountsAdapter(_ABSAdapter):
                     period,
                     previous,
                 )
-                evidence = f"GDP chain-volume SA time series; {column}"
+                evidence_column = (
+                    "Quarterly growth (%)"
+                    if name.endswith("(QoQ)")
+                    else "Through the year (%) / Through the year growth (%)"
+                )
+                evidence = f"GDP chain-volume SA time series; {evidence_column}"
             elif name == "Net Exports Contribution to GDP Growth (QoQ)":
                 pair = _time_series_pair(
                     page,
@@ -1285,7 +1362,7 @@ class TradeAdapter(_ABSAdapter):
         for event in events:
             name = event.indicator.name
             if name == "Balance on Goods":
-                pair = _key_pair(page, caption, "Balance on goods", period, previous)
+                pair = _key_pair(page, caption, "Balance on goods", period, previous, unit="$m")
                 evidence = "Key Figures, seasonally adjusted; Balance on goods; $m"
             else:
                 label = (
@@ -1293,13 +1370,13 @@ class TradeAdapter(_ABSAdapter):
                     if name == "Exports of Goods (MoM)"
                     else "Debits (Imports of goods)"
                 )
-                table = _table(page, caption)
+                table = _table(page, caption, required_row=label)
                 current_column = _range_header(table, previous, period, percentage=True)
                 row, label_index = _row(table, label)
                 actual = _at(row, label_index + current_column, f"{label} current monthly %")
                 levels = []
                 for observation_period in (period, previous, two_back):
-                    column = _period_header(table, observation_period)
+                    column = _period_header(table, observation_period, unit="$m")
                     value = _at(row, label_index + column, f"{label} · {observation_period} · $m")
                     levels.append(abs(value) if name == "Imports of Goods (MoM)" else value)
                 current_value, previous_value, earlier = levels

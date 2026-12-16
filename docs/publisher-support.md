@@ -3,8 +3,11 @@
 The collector has an explicit allow-list: an indicator is automated only when its
 exact catalogue name and `source_release` are registered below. Every actual and
 previous value comes from the publisher's own release. A missing, delayed, changed,
-or ambiguous source fails the whole source-release update and leaves stored values
-unchanged. Exclusions remain maintainable through the committed CSV importer.
+or ambiguous current release fails the whole source-release update and leaves stored
+values unchanged. If an optional prior-period source needed only for `previous` is
+unavailable, the current actual is still collected, `previous` is left blank (an
+existing stored previous value is never cleared), and the evidence notes why.
+Exclusions remain maintainable through the committed CSV importer.
 
 Every registered event becomes due at Sydney `release_at + 2 minutes`. The normal
 bounded retries and independent daily reconciliation then apply as described in the
@@ -21,7 +24,7 @@ page read for the event.
 
 | Source release | Exact supported indicators | Publisher mapping and evidence |
 | --- | --- | --- |
-| Labour Force, Australia | `Employment Change`; `Full-Time Employment Change`; `Part-Time Employment Change`; `Unemployment Rate`; `Participation Rate` | Seasonally adjusted Key statistics and the matching direct employment-change sentence. Signed person changes are explicitly scaled to thousand-persons and cross-checked; previous employment changes come from the prior month's publisher release. Rates use current/prior percentage cells. |
+| Labour Force, Australia | `Employment Change`; `Full-Time Employment Change`; `Part-Time Employment Change`; `Unemployment Rate`; `Participation Rate` | Seasonally adjusted Key statistics and the matching direct employment-change sentence. Signed person changes are explicitly scaled to thousand-persons and cross-checked; previous employment changes come from the prior month's publisher release. If a prior release is unavailable or lacks the full-time/part-time split, the total previous is used where present and unavailable split previous values stay blank. |
 | Consumer Price Index, Australia | `Consumer Price Index (MoM)`; `Consumer Price Index (YoY)`; `Consumer Price Index (Index)`; `Trimmed Mean CPI (MoM)`; `Trimmed Mean CPI (YoY)` | Monthly Table 6. All-groups original monthly/annual movements and the weighted-capital-city index are distinct from seasonally adjusted trimmed-mean analytical rows. |
 | Consumer Price Index, Australia | `Consumer Price Index (QoQ)`; `Consumer Price Index (YoY, Quarterly)`; `Trimmed Mean CPI (YoY, Quarterly)` | Quarter-month releases only. The page-discovered Appendix 1a workbook supplies direct seasonally adjusted analytical quarterly percentage series for all three indicators. Monthly Table 6 and quarterly rows are never interchanged, and original-basis values are not substituted. Quarter reference dates are stored at the quarter start. |
 | Wage Price Index, Australia | `Wage Price Index (QoQ)`; `Wage Price Index (YoY)` | Table 1 seasonally adjusted quarterly and annual percentage changes for the matching quarter. |
@@ -53,7 +56,7 @@ one, and consensus is never supplied or modified by these adapters.
 | RBA Credit and Money statistics | `Private Sector Credit (MoM)` | The same table's `Total credit` row and current/prior monthly columns. This is not the Housing row and is not calculated from levels. |
 | RBA Credit and Money statistics | `Private Sector Credit (YoY)` | `Total credit`, current year-ended column. Previous comes from the prior reference month's publisher release when indexed; otherwise it is blank. |
 | RBA Index of Commodity Prices | `Index of Commodity Prices (YoY, SDR)` | The release discovered through the yearly index, matching its reference month and unique headline year-percentage change **in SDR terms**. `decreased by` is stored as a negative change. |
-| Statement by the Monetary Policy Board: Monetary Policy Decision | `Cash Rate Target` | A dated statement discovered through the RBA yearly media-release index. Unchanged statements print actual and previous directly; raised/lowered targets use the preceding publisher decision, including the previous year's index at a year boundary, and validate the printed basis-point change. |
+| Statement by the Monetary Policy Board: Monetary Policy Decision | `Cash Rate Target` | A dated statement discovered through the RBA yearly media-release index. Unchanged statements print actual and previous directly; raised/lowered targets use the preceding publisher decision, including the previous year's index at a year boundary, and validate any printed basis-point change. Historical RBA wording variants, including the Exchange Settlement balances clause and statements without a basis-point phrase, are supported. |
 
 RBA exclusions are deliberate: Personal credit, Business credit, Broad money, any
 growth rate derived from levels, Australian-dollar or monthly commodity-price

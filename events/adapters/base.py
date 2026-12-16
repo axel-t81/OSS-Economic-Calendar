@@ -18,7 +18,8 @@ _NUMBER = re.compile(r"^[+-]?(?:\d+(?:,\d{3})*|\d*)(?:\.\d+)?$")
 
 def text(value: object) -> str:
     """Normalize publisher text without throwing away meaningful minus signs."""
-    normalized = unicodedata.normalize("NFKC", str(value or ""))
+    source = "" if value is None else str(value)
+    normalized = unicodedata.normalize("NFKC", source)
     return " ".join(normalized.replace("−", "-").replace("–", "-").split())
 
 
@@ -63,8 +64,18 @@ class PublisherClient:
 
     def url(self, base: str, href: str) -> str:
         url = urljoin(base, href)
-        parts = urlsplit(url)
-        if parts.scheme != "https" or parts.hostname != self.allowed_host:
+        try:
+            parts = urlsplit(url)
+            port = parts.port
+        except ValueError as exc:
+            raise CollectionFetchError("publisher link is malformed") from exc
+        if (
+            parts.scheme != "https"
+            or parts.hostname != self.allowed_host
+            or parts.username is not None
+            or parts.password is not None
+            or port not in (None, 443)
+        ):
             raise CollectionFetchError("publisher link left the expected HTTPS host")
         return url
 

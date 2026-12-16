@@ -46,6 +46,7 @@ COMMODITY_PREVIOUS = (
 )
 MEDIA_2026 = "https://www.rba.gov.au/media-releases/2026/"
 MEDIA_2025 = "https://www.rba.gov.au/media-releases/2025/"
+MEDIA_2024 = "https://www.rba.gov.au/media-releases/2024/"
 CASH_UNCHANGED = "https://www.rba.gov.au/media-releases/2026/mr-26-33.html"
 CASH_RAISED = "https://www.rba.gov.au/media-releases/2026/mr-26-30.html"
 CASH_RAISED_PREVIOUS = "https://www.rba.gov.au/media-releases/2026/mr-26-27.html"
@@ -53,6 +54,9 @@ CASH_YEAR_START = "https://www.rba.gov.au/media-releases/2026/mr-26-03.html"
 CASH_PRIOR_YEAR = "https://www.rba.gov.au/media-releases/2025/mr-25-33.html"
 CASH_LOWERED = "https://www.rba.gov.au/media-releases/2025/mr-25-22.html"
 CASH_LOWERED_PREVIOUS = "https://www.rba.gov.au/media-releases/2025/mr-25-17.html"
+CASH_2025_UNCHANGED_ES = "https://www.rba.gov.au/media-releases/2025/mr-25-10.html"
+CASH_2025_LOWER_NO_BP = "https://www.rba.gov.au/media-releases/2025/mr-25-03.html"
+CASH_2024_UNCHANGED_ES = "https://www.rba.gov.au/media-releases/2024/mr-24-27.html"
 
 
 def fixture(name: str) -> bytes:
@@ -105,6 +109,7 @@ def cash_pages() -> FakeHttpClient:
         {
             MEDIA_2026: "media-index-2026.html",
             MEDIA_2025: "media-index-2025.html",
+            MEDIA_2024: "media-index-2024.html",
             CASH_UNCHANGED: "mr-26-33.html",
             CASH_RAISED: "mr-26-30.html",
             CASH_RAISED_PREVIOUS: "mr-26-27.html",
@@ -112,6 +117,9 @@ def cash_pages() -> FakeHttpClient:
             CASH_PRIOR_YEAR: "mr-25-33.html",
             CASH_LOWERED: "mr-25-22.html",
             CASH_LOWERED_PREVIOUS: "mr-25-17.html",
+            CASH_2025_UNCHANGED_ES: "mr-25-10.html",
+            CASH_2025_LOWER_NO_BP: "mr-25-03.html",
+            CASH_2024_UNCHANGED_ES: "mr-24-27.html",
         }
     )
 
@@ -319,6 +327,85 @@ class RBAAdapterTests(TestCase):
         )
         with self.assertRaisesRegex(CollectionFetchError, "does not reconcile"):
             CashRateAdapter(client=http).collect([self.cash_event(2026, 11, 3)])
+
+    def test_unchanged_es_balances_clause_is_supported(self) -> None:
+        http = cash_pages()
+        source = CashRateAdapter(client=http).collect([self.cash_event(2025, 4, 1)])
+        result = source.results[0]
+        self.assertEqual((result.actual, result.previous), (Decimal("4.10"), Decimal("4.10")))
+        self.assertEqual(source.source_url, CASH_2025_UNCHANGED_ES)
+        self.assertEqual(http.calls, [MEDIA_2025, CASH_2025_UNCHANGED_ES])
+
+    def test_lower_without_printed_basis_points_uses_prior_year_es_clause_decision(self) -> None:
+        http = cash_pages()
+        source = CashRateAdapter(client=http).collect([self.cash_event(2025, 2, 18)])
+        result = source.results[0]
+        self.assertEqual((result.actual, result.previous), (Decimal("4.10"), Decimal("4.35")))
+        self.assertEqual(source.source_url, CASH_2025_LOWER_NO_BP)
+        self.assertIn(CASH_2024_UNCHANGED_ES, result.evidence)
+        self.assertEqual(
+            http.calls,
+            [MEDIA_2025, CASH_2025_LOWER_NO_BP, MEDIA_2024, CASH_2024_UNCHANGED_ES],
+        )
+
+    def test_second_sentence_es_balances_clause_is_supported(self) -> None:
+        http = cash_pages()
+        body = fixture("mr-26-30.html").replace(
+            b"to 4.85 per cent.</p>",
+            (
+                b"to 4.85 per cent. It also increased the interest rate on Exchange "
+                b"Settlement balances by 25 basis points to 4.75 per cent.</p>"
+            ),
+            1,
+        )
+        http.set(CASH_RAISED, body)
+        source = CashRateAdapter(client=http).collect([self.cash_event(2026, 11, 3)])
+        result = source.results[0]
+        self.assertEqual((result.actual, result.previous), (Decimal("4.85"), Decimal("4.60")))
+
+    def test_missing_prior_year_index_leaves_previous_blank_without_blocking_actual(self) -> None:
+        http = cash_pages()
+        del http.pages[MEDIA_2025]
+        source = CashRateAdapter(client=http).collect([self.cash_event(2026, 2, 3)])
+        result = source.results[0]
+        self.assertEqual((result.actual, result.previous), (Decimal("3.85"), None))
+        self.assertIn("prior-year decision index unavailable", result.evidence)
+        self.assertIn("previous left blank", result.evidence)
+
+    def test_missing_prior_statement_leaves_previous_blank_without_blocking_actual(self) -> None:
+        http = cash_pages()
+        del http.pages[CASH_RAISED_PREVIOUS]
+        source = CashRateAdapter(client=http).collect([self.cash_event(2026, 11, 3)])
+        result = source.results[0]
+        self.assertEqual((result.actual, result.previous), (Decimal("4.85"), None))
+        self.assertIn("previous left blank", result.evidence)
+
+    def test_financial_prior_yoy_missing_leaves_only_previous_yoy_blank(self) -> None:
+        http = financial_pages()
+        del http.pages[FIN_PREVIOUS]
+        source = FinancialAggregatesAdapter(client=http).collect(self.financial_events())
+        by_name = {result.indicator.name: result for result in source.results}
+        self.assertEqual(
+            (by_name[HOUSING_CREDIT].actual, by_name[HOUSING_CREDIT].previous),
+            (Decimal("0.4"), Decimal("0.4")),
+        )
+        self.assertEqual(
+            (by_name[PRIVATE_CREDIT_MOM].actual, by_name[PRIVATE_CREDIT_MOM].previous),
+            (Decimal("0.4"), Decimal("0.6")),
+        )
+        self.assertEqual(
+            (by_name[PRIVATE_CREDIT_YOY].actual, by_name[PRIVATE_CREDIT_YOY].previous),
+            (Decimal("8.1"), None),
+        )
+        self.assertIn("previous left blank", by_name[PRIVATE_CREDIT_YOY].evidence)
+
+    def test_commodity_prior_missing_leaves_previous_blank_without_blocking_actual(self) -> None:
+        http = commodity_pages()
+        del http.pages[COMMODITY_PREVIOUS]
+        source = CommodityPricesAdapter(client=http).collect([self.commodity_event()])
+        result = source.results[0]
+        self.assertEqual((result.actual, result.previous), (Decimal("8.1"), None))
+        self.assertIn("previous left blank", result.evidence)
 
     def test_support_metadata_and_exact_registration(self) -> None:
         registry = AdapterRegistry()

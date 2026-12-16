@@ -23,6 +23,7 @@ class AdapterScalarTests(SimpleTestCase):
 
     def test_text_decodes_normalized_labels_and_minus_signs(self) -> None:
         self.assertEqual(text("Total\u00a0credit  −0.6%"), "Total credit -0.6%")
+        self.assertEqual(text(0), "0")
 
     def test_month_and_quarter_periods_cross_year_boundaries(self) -> None:
         self.assertEqual(shift_month(date(2026, 1, 1), -1), date(2025, 12, 1))
@@ -71,6 +72,8 @@ class PublisherClientTests(SimpleTestCase):
             "https://rba.gov.au/table",
             "https://www.rba.gov.au.example.com/table",
             "https://example.com/table",
+            "https://user:pass@www.rba.gov.au/table",
+            "https://www.rba.gov.au:8443/table",
         ):
             with self.subTest(url=url), self.assertRaises(CollectionFetchError):
                 client.get(url)
