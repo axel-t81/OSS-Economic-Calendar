@@ -10,7 +10,6 @@ from __future__ import annotations
 import fcntl
 import logging
 import re
-from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -201,7 +200,7 @@ class Collector:
         if event_id is not None and indicator is not None:
             raise ValueError("event_id and indicator filters are mutually exclusive")
         queryset = Event.objects.select_related("indicator", "collection_state").filter(
-            release_at__lte=now - FIRST_ATTEMPT_DELAY
+            indicator__is_active=True, release_at__lte=now - FIRST_ATTEMPT_DELAY
         )
         if event_id is not None:
             queryset = queryset.filter(pk=event_id)
@@ -306,32 +305,31 @@ class Collector:
             diagnostic,
         )
         if not dry_run:
-            retry_buckets: dict[datetime | None, list[Event]] = defaultdict(list)
+            next_attempts = {}
             for event in events:
                 failed_before = attempt_counts[event.pk] - 1
-                next_attempt = (
+                next_attempts[event.pk] = (
                     now + self.retry_delays[failed_before]
                     if failed_before < len(self.retry_delays)
                     else None
                 )
-                retry_buckets[next_attempt].append(event)
-            for next_attempt, targets in retry_buckets.items():
-                try:
-                    record_failure(
-                        targets,
-                        source_url=work.registration.adapter.source_url,
-                        parser_version=work.registration.adapter.parser_version,
-                        error=diagnostic,
-                        next_attempt_at=next_attempt,
-                    )
-                except Exception as bookkeeping_error:
-                    # Keep independent releases isolated without exposing database
-                    # internals, tracebacks or adapter payloads in logs.
-                    logger.error(
-                        "Could not record collector failure for release=%s (%s)",
-                        work.registration.source_release,
-                        type(bookkeeping_error).__name__,
-                    )
+            try:
+                record_failure(
+                    events,
+                    source_url=work.registration.adapter.source_url,
+                    parser_version=work.registration.adapter.parser_version,
+                    error=diagnostic,
+                    next_attempt_at=None,
+                    next_attempts=next_attempts,
+                )
+            except Exception as bookkeeping_error:
+                # Keep independent releases isolated without exposing database
+                # internals, tracebacks or adapter payloads in logs.
+                logger.error(
+                    "Could not record collector failure for release=%s (%s)",
+                    work.registration.source_release,
+                    type(bookkeeping_error).__name__,
+                )
         return ReleaseResult(work.registration, events, error=diagnostic)
 
 

@@ -1394,6 +1394,31 @@ class RecordFailureTests(CollectionTestCase):
         )
         self.assertEqual(FetchAttempt.objects.count(), 0)
 
+    def test_per_event_retry_bookkeeping_rolls_back_as_one_release(self) -> None:
+        original_set_state = services._set_state
+
+        def explode_on_second(event, **fields):
+            if event.pk == self.participation_event.pk:
+                raise RuntimeError("database went away")
+            return original_set_state(event, **fields)
+
+        with (
+            mock.patch("events.services._set_state", side_effect=explode_on_second),
+            self.assertRaises(RuntimeError),
+        ):
+            record_failure(
+                [self.unemployment_event, self.participation_event],
+                source_url=RELEASE_URL,
+                parser_version=PARSER,
+                error="publisher unavailable",
+                next_attempts={
+                    self.unemployment_event.pk: NOW + timedelta(minutes=4),
+                    self.participation_event.pk: None,
+                },
+            )
+        self.assertEqual(FetchAttempt.objects.count(), 0)
+        self.assertEqual(CollectionState.objects.count(), 0)
+
 
 class FakeAdapter:
     """A deterministic source release; outcomes may be exceptions or row factories."""
@@ -1487,6 +1512,18 @@ class CollectorEngineTests(CollectorTestCase):
         self.assertIsNone(self.participation_event.actual)
         self.assertFalse(CollectionState.objects.filter(event=self.participation_event).exists())
 
+    def test_retired_registered_indicator_is_never_fetched_or_retried(self) -> None:
+        self.participation.is_active = False
+        self.participation.save(update_fields=["is_active"])
+        due = self.run_at(NOW)
+        self.assertEqual(due.event_count, 1)
+        reconciled = self.run_at(NOW + timedelta(days=1), reconcile=True)
+        self.assertEqual(reconciled.event_count, 1)
+        fetched_indicators = {name for call in self.adapter.calls for name, _period in call}
+        self.assertEqual(fetched_indicators, {self.unemployment.name})
+        self.assertFalse(CollectionState.objects.filter(event=self.participation_event).exists())
+        self.assertFalse(FetchAttempt.objects.filter(event=self.participation_event).exists())
+
     def test_bounded_retries_then_exhaustion_and_no_more_due_fetches(self) -> None:
         moment = NOW
         for count, delay in enumerate((4, 8, 15, 30, 60), start=1):
@@ -1526,6 +1563,9 @@ class CollectorEngineTests(CollectorTestCase):
         self.assertIsNone(exhausted.next_attempt_at)
         self.assertEqual(retrying.status, CollectionState.Status.RETRYING)
         self.assertEqual(retrying.next_attempt_at, NOW + timedelta(minutes=4))
+        attempts = list(FetchAttempt.objects.all())
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual({attempt.attempted_at for attempt in attempts}, {NOW})
 
     def test_missed_retry_is_due_after_scheduler_downtime(self) -> None:
         CollectionState.objects.create(

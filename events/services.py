@@ -555,7 +555,8 @@ def record_failure(
     source_url: str,
     parser_version: str,
     error: str,
-    next_attempt_at: datetime | None,
+    next_attempt_at: datetime | None = None,
+    next_attempts: Mapping[int, datetime | None] | None = None,
     retrieved_at: datetime | None = None,
     notes: str = "",
 ) -> list[FetchAttempt]:
@@ -564,17 +565,30 @@ def record_failure(
     Stored values are never touched: a failed fetch is not an empty result. The
     attempt is logged, and each event's state gains one failed attempt and the
     error. ``next_attempt_at`` is when to retry; None means retries have run out
-    and the event is left for the daily reconciliation sweep.
+    and the event is left for the daily reconciliation sweep. ``next_attempts``
+    may instead give each event ID its own deadline, while keeping one fetch's
+    failure attempts and state updates in this same transaction and timestamp.
     """
     targets = list(dict.fromkeys(events))
+    retry_times = dict(next_attempts) if next_attempts is not None else None
     problems = _check_evidence(source_url, parser_version)
     if not targets:
         problems.append("no events to record")
     if not (error or "").strip():
         problems.append("error is required: a failed attempt must say why")
+    if retry_times is not None:
+        if next_attempt_at is not None:
+            problems.append("use either next_attempt_at or next_attempts, not both")
+        if set(retry_times) != {event.pk for event in targets}:
+            problems.append("next_attempts must contain exactly the target event IDs")
     for name, value in (("retrieved_at", retrieved_at), ("next_attempt_at", next_attempt_at)):
         if value is not None:
             timestamp_problem = _aware_datetime_problem(name, value)
+            if timestamp_problem:
+                problems.append(timestamp_problem)
+    for event_pk, value in (retry_times or {}).items():
+        if value is not None:
+            timestamp_problem = _aware_datetime_problem(f"next_attempts[{event_pk}]", value)
             if timestamp_problem:
                 problems.append(timestamp_problem)
     if problems:
@@ -582,13 +596,16 @@ def record_failure(
 
     with transaction.atomic():
         attempted_at = timezone.now()
-        status = (
-            CollectionState.Status.RETRYING
-            if next_attempt_at is not None
-            else CollectionState.Status.EXHAUSTED
-        )
         attempts = []
         for event in targets:
+            event_next_attempt = (
+                retry_times[event.pk] if retry_times is not None else next_attempt_at
+            )
+            status = (
+                CollectionState.Status.RETRYING
+                if event_next_attempt is not None
+                else CollectionState.Status.EXHAUSTED
+            )
             # By id, so nothing gets cached on the caller's instance (see _set_state).
             attempts.append(
                 FetchAttempt.objects.create(
@@ -607,7 +624,7 @@ def record_failure(
                 event,
                 status=status,
                 attempt_count=(state.attempt_count if state is not None else 0) + 1,
-                next_attempt_at=next_attempt_at,
+                next_attempt_at=event_next_attempt,
                 last_attempt_at=attempted_at,
                 last_error=error,
             )
