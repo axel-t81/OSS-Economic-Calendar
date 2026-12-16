@@ -91,6 +91,12 @@ DATABASES = {
         "ENGINE": "django.db.backends.sqlite3",
         # pathlib handles absolute DJANGO_DB_PATH values (e.g. /data/db.sqlite3 on Fly)
         "NAME": BASE_DIR / os.environ.get("DJANGO_DB_PATH", "db.sqlite3"),
+        # Single-writer SQLite: take the write lock at BEGIN so a collector/admin
+        # read-then-write transaction cannot fail on lock upgrade.
+        "OPTIONS": {
+            "timeout": 20,
+            "transaction_mode": "IMMEDIATE",
+        },
     }
 }
 

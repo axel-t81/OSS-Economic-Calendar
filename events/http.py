@@ -30,12 +30,13 @@ class HttpPolicy:
     """Resource and request-frequency limits shared by a client's requests."""
 
     timeout_seconds: float = 15.0
+    deadline_seconds: float = 60.0
     min_interval_seconds: float = 1.0
     max_response_bytes: int = 5 * 1024 * 1024
     user_agent: str = "OSS-Economic-Calendar/1.0 (open-source economic calendar)"
 
     def __post_init__(self) -> None:
-        for name in ("timeout_seconds", "min_interval_seconds"):
+        for name in ("timeout_seconds", "deadline_seconds", "min_interval_seconds"):
             value = getattr(self, name)
             try:
                 valid = math.isfinite(value) and value > 0
@@ -49,8 +50,12 @@ class HttpPolicy:
             or self.max_response_bytes <= 0
         ):
             raise ValueError("max_response_bytes must be a positive integer")
-        if not isinstance(self.user_agent, str) or not self.user_agent.strip():
-            raise ValueError("user_agent must not be blank")
+        if (
+            not isinstance(self.user_agent, str)
+            or not self.user_agent.strip()
+            or _has_invalid_header_characters(self.user_agent)
+        ):
+            raise ValueError("user_agent must be non-blank without control characters")
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +83,7 @@ class HttpClient:
         *,
         opener: Any = None,
         clock: Callable[[], float] = time.monotonic,
+        deadline_clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.policy = policy if policy is not None else HttpPolicy()
@@ -88,6 +94,7 @@ class HttpClient:
         else:
             self._open = opener.open
         self._clock = clock
+        self._deadline_clock = deadline_clock
         self._sleep = sleep
         self._last_request_at: float | None = None
 
@@ -99,21 +106,31 @@ class HttpClient:
         last_modified: str | None = None,
     ) -> HttpResponse:
         """GET a URL, optionally revalidating stored entity tags and timestamps."""
+        _validate_url(url)
+        for name, value in (("etag", etag), ("last_modified", last_modified)):
+            if value is not None and (
+                not isinstance(value, str) or _has_invalid_header_characters(value)
+            ):
+                raise HttpError(f"conditional request header {name} is invalid")
         headers = {"User-Agent": self.policy.user_agent}
         if etag is not None:
             headers["If-None-Match"] = etag
         if last_modified is not None:
             headers["If-Modified-Since"] = last_modified
-        request = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            request = urllib.request.Request(url, headers=headers, method="GET")
+        except (TypeError, ValueError) as exc:
+            raise HttpError("request URL is malformed") from exc
 
         self._wait_for_turn()
+        deadline = self._deadline_clock() + self.policy.deadline_seconds
         try:
             with self._open(request, timeout=self.policy.timeout_seconds) as response:
-                return self._read_response(response, url)
+                return self._read_response(response, url, deadline)
         except urllib.error.HTTPError as exc:
             if exc.code == 304:
                 try:
-                    return self._read_response(exc, url)
+                    return self._read_response(exc, url, deadline)
                 finally:
                     exc.close()
             exc.close()
@@ -135,9 +152,10 @@ class HttpClient:
         # through the same client cannot create an unpaced request burst.
         self._last_request_at = now
 
-    def _read_response(self, response: Any, requested_url: str) -> HttpResponse:
+    def _read_response(self, response: Any, requested_url: str, deadline: float) -> HttpResponse:
         status = _response_status(response)
         url = _response_url(response, requested_url)
+        _validate_url(url, final=True)
         headers = _response_headers(response)
         if status == 304:
             return HttpResponse(
@@ -156,12 +174,18 @@ class HttpClient:
         if declared_size is not None and declared_size > limit:
             raise ResponseTooLarge(f"Response from {_safe_url(url)} exceeds the {limit}-byte limit")
 
+        read_chunk = getattr(response, "read1", None) or response.read
         body = bytearray()
         while True:
+            if self._deadline_clock() > deadline:
+                raise HttpError(
+                    f"Response from {_safe_url(url)} exceeded the "
+                    f"{self.policy.deadline_seconds:g}-second deadline"
+                )
             # Read at most one byte beyond the remaining allowance. This detects
             # an oversized body without allocating an unbounded response buffer.
             read_size = min(_READ_CHUNK_BYTES, limit - len(body) + 1)
-            chunk = response.read(read_size)
+            chunk = read_chunk(read_size)
             if not chunk:
                 break
             if len(body) + len(chunk) > limit:
@@ -214,6 +238,31 @@ def _content_length(headers: Mapping[str, str]) -> int | None:
     except ValueError:
         return None
     return size if size >= 0 else None
+
+
+def _has_invalid_header_characters(value: str) -> bool:
+    return any(ord(char) < 0x20 or ord(char) >= 0x7F for char in value)
+
+
+def _validate_url(url: object, *, final: bool = False) -> None:
+    """Only allow ordinary http(s) URLs, with no embedded credentials."""
+    if not isinstance(url, str):
+        raise HttpError("request URL must be an http(s) URL")
+    if _has_invalid_header_characters(url) or any(char.isspace() for char in url):
+        raise HttpError("request URL contains invalid characters")
+    try:
+        parts = urllib.parse.urlsplit(url)
+        hostname = parts.hostname
+    except ValueError as exc:
+        raise HttpError("request URL is malformed") from exc
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc or not hostname:
+        if final:
+            raise HttpError("redirected to an unsupported or malformed URL")
+        scheme = parts.scheme.lower()
+        label = f"'{scheme}'" if scheme else "missing"
+        raise HttpError(f"URL scheme must be http or https (got {label})")
+    if parts.username is not None or parts.password is not None:
+        raise HttpError("URLs with embedded credentials are not supported")
 
 
 def _safe_url(url: str) -> str:

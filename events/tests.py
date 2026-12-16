@@ -1128,6 +1128,32 @@ class RecordResultsTests(CollectionTestCase):
         self.assertFalse(ResultRevision.objects.exists())
         self.assertFalse(CollectionState.objects.exists())
 
+    def test_event_identity_changed_before_the_write_rolls_back_everything(self) -> None:
+        original_find_event = services.find_event
+
+        def find_then_move(indicator, reference_period):
+            event = original_find_event(indicator, reference_period)
+            if event.pk == self.unemployment_event.pk:
+                Event.objects.filter(pk=event.pk).update(reference_period=date(2026, 9, 1))
+            return event
+
+        with mock.patch("events.services.find_event", side_effect=find_then_move):
+            with self.assertRaises(CollectionError) as caught:
+                collect(
+                    [
+                        PublisherResult(self.unemployment, OCTOBER, actual=Decimal("4.9")),
+                        PublisherResult(self.participation, OCTOBER, actual=Decimal("64.5")),
+                    ]
+                )
+        self.assertEqual(
+            caught.exception.problems,
+            ["Unemployment Rate · OCT 2026: the scheduled event changed while collecting"],
+        )
+        self.assert_nothing_collected()
+        moved = Event.objects.get(pk=self.unemployment_event.pk)
+        self.assertEqual(moved.reference_period, date(2026, 9, 1))
+        self.assertIsNone(moved.actual)
+
     def test_retrieved_at_must_be_an_aware_datetime(self) -> None:
         for value in (None, "2026-11-19T11:31:00+11:00", date(2026, 11, 19)):
             with self.subTest(value=value), self.assertRaises(CollectionError) as caught:
@@ -1375,6 +1401,18 @@ class RecordFailureTests(CollectionTestCase):
         )
         self.assertEqual(FetchAttempt.objects.count(), 0)
 
+    def test_a_non_string_failure_error_is_refused_cleanly(self) -> None:
+        with self.assertRaises(CollectionError) as caught:
+            record_failure(
+                [self.unemployment_event],
+                source_url=RELEASE_URL,
+                parser_version=PARSER,
+                error=123,
+            )
+        self.assertEqual(
+            caught.exception.problems, ["error is required: a failed attempt must say why"]
+        )
+
     def test_timestamps_must_be_aware_datetimes(self) -> None:
         with self.assertRaises(CollectionError) as caught:
             record_failure(
@@ -1411,8 +1449,8 @@ class RecordFailureTests(CollectionTestCase):
                 source_url=RELEASE_URL,
                 parser_version=PARSER,
                 error="publisher unavailable",
-                next_attempts={
-                    self.unemployment_event.pk: NOW + timedelta(minutes=4),
+                next_attempt_delays={
+                    self.unemployment_event.pk: timedelta(minutes=4),
                     self.participation_event.pk: None,
                 },
             )
@@ -1633,9 +1671,83 @@ class CollectorEngineTests(CollectorTestCase):
         self.assertEqual(report.event_count, 3)
         self.assertEqual(len(self.adapter.calls), 2)
         periods = [call[0][1] for call in self.adapter.calls]
-        self.assertEqual(periods, [date(2026, 9, 1), OCTOBER])
+        self.assertEqual(periods, [OCTOBER, date(2026, 9, 1)])
         september.refresh_from_db()
         self.assertEqual(september.actual, Decimal("4.9"))
+
+    def test_one_release_with_multiple_reference_periods_is_fetched_atomically(self) -> None:
+        quarterly = make_indicator("Quarterly Measure", frequency=Indicator.Frequency.QUARTERLY)
+        quarterly_event = self.schedule(quarterly, reference_period=date(2026, 7, 1))
+        registry = AdapterRegistry()
+        registry.register(
+            source=Indicator.Source.ABS,
+            source_release="Test Release",
+            indicators=[self.unemployment.name, quarterly.name],
+            adapter=self.adapter,
+        )
+        with mock.patch("events.services.timezone.now", return_value=NOW):
+            report = Collector(registry).run(now=NOW)
+        self.assertEqual(len(report.releases), 1)
+        self.assertEqual(report.failed_count, 0)
+        self.assertEqual(report.event_count, 2)
+        self.assertEqual(len(self.adapter.calls), 1)
+        self.assertEqual(
+            {period for _name, period in self.adapter.calls[0]},
+            {date(2026, 7, 1), OCTOBER},
+        )
+        for event in (self.unemployment_event, quarterly_event):
+            event.refresh_from_db()
+            self.assertEqual(event.actual, Decimal("4.9"))
+
+    def test_generator_source_results_are_not_consumed_by_coverage_validation(self) -> None:
+        def source(events):
+            return SourceResult(
+                (
+                    PublisherResult(event.indicator, event.reference_period, actual=Decimal("4.9"))
+                    for event in events
+                ),
+                RELEASE_URL,
+                NOW,
+                PARSER,
+            )
+
+        self.adapter.outcomes.append(source)
+        report = self.run_at(NOW)
+        self.assertEqual(report.failed_count, 0)
+        self.assertEqual((report.event_count, report.updated_count), (2, 2))
+        for event in (self.unemployment_event, self.participation_event):
+            event.refresh_from_db()
+            self.assertEqual(event.actual, Decimal("4.9"))
+
+    def test_empty_adapter_diagnostic_still_schedules_a_retry(self) -> None:
+        self.adapter.outcomes.append(CollectionFetchError(""))
+        report = self.run_at(NOW)
+        self.assertEqual(report.failed_count, 1)
+        state = CollectionState.objects.get(event=self.unemployment_event)
+        self.assertEqual(state.status, CollectionState.Status.RETRYING)
+        self.assertEqual(state.attempt_count, 1)
+        self.assertEqual(state.next_attempt_at, NOW + timedelta(minutes=4))
+        self.assertTrue(state.last_error.strip())
+
+    def test_retry_deadline_is_anchored_to_failure_time(self) -> None:
+        later = NOW + timedelta(minutes=5)
+        self.adapter.outcomes.append(CollectionFetchError("delayed"))
+        with mock.patch("events.services.timezone.now", return_value=later):
+            self.collector.run(now=NOW)
+        state = CollectionState.objects.get(event=self.unemployment_event)
+        self.assertEqual(state.last_attempt_at, later)
+        self.assertEqual(state.next_attempt_at, later + timedelta(minutes=4))
+
+    def test_database_error_is_not_recorded_as_a_publisher_failure(self) -> None:
+        from django.db import DatabaseError
+
+        with (
+            mock.patch("events.collector.record_results", side_effect=DatabaseError("locked")),
+            self.assertRaises(DatabaseError),
+        ):
+            self.run_at(NOW)
+        self.assertFalse(FetchAttempt.objects.exists())
+        self.assertFalse(CollectionState.objects.exists())
 
     def test_dry_run_success_and_failure_write_nothing(self) -> None:
         success = self.run_at(NOW, dry_run=True)
@@ -1845,6 +1957,30 @@ class RefreshResultsCommandTests(CollectorTestCase):
         self.assertEqual(len(self.adapter.calls), 1)
         self.assertTrue(CollectorState.objects.exists())
 
+    def test_runner_survives_a_failed_tick_and_releases_its_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "collector.lock"
+            with (
+                mock.patch(
+                    "events.management.commands.refresh_results.reconciliation_due",
+                    return_value=False,
+                ),
+                mock.patch.object(self.collector, "run", side_effect=[RuntimeError("boom")]),
+                mock.patch(
+                    "events.management.commands.refresh_results.time.sleep",
+                    side_effect=KeyboardInterrupt,
+                ),
+                mock.patch("events.management.commands.refresh_results.logger") as logged,
+            ):
+                out, err = self.invoke("--run", lock_path=path)
+            with CollectorLock(path) as acquired:
+                self.assertTrue(acquired)
+        self.assertIn("Collector runner started", out)
+        self.assertIn("Collector tick failed (RuntimeError)", err)
+        self.assertNotIn("boom", err)
+        self.assertIn("Collector runner stopped", out)
+        logged.error.assert_called_once_with("Collector tick failed: %s", "RuntimeError")
+
     def test_run_rejects_one_shot_options(self) -> None:
         for args in (("--run", "--dry-run"), ("--run", "--reconcile"), ("--run", "--event-id", 1)):
             with self.subTest(args=args), self.assertRaises(CommandError):
@@ -2035,22 +2171,66 @@ class HttpClientTests(TestCase):
         self.assertAlmostEqual(sleep.call_args.args[0], 0.8)
         self.assertEqual(len(opener.requests), 2)
 
-    def test_network_diagnostic_excludes_credentials_query_and_exception_payload(self) -> None:
-        secret_url = "https://user:password@example.org/release?token=secret"
+    def test_network_diagnostic_excludes_query_and_exception_payload(self) -> None:
+        secret_url = "https://example.org/release?token=secret"
         opener = FakeOpener(urllib.error.URLError("response body and token=secret"))
         with self.assertRaises(HttpError) as caught:
             HttpClient(opener=opener).get(secret_url)
         message = str(caught.exception)
         self.assertIn("https://example.org/release", message)
-        for secret in ("password", "token", "response body"):
+        for secret in ("token", "response body"):
             self.assertNotIn(secret, message)
+
+    def test_only_http_and_https_urls_without_credentials_are_accepted(self) -> None:
+        opener = FakeOpener()
+        client = HttpClient(opener=opener)
+        for url in (
+            "file:///etc/passwd",
+            "ftp://example.org/release",
+            "data:text/plain,secret",
+            "https://user:password@example.org/release",
+            "https://",
+            "not a url",
+            "https://example.org/release\nX-Secret: yes",
+        ):
+            with self.subTest(url=url), self.assertRaises(HttpError):
+                client.get(url)
+        self.assertEqual(opener.requests, [])
+
+    def test_redirect_to_an_unsupported_url_is_refused(self) -> None:
+        response = FakeHttpResponse(b"body", url="file:///etc/passwd")
+        with self.assertRaises(HttpError) as caught:
+            HttpClient(opener=FakeOpener(response)).get(RELEASE_URL)
+        self.assertIn("redirected to an unsupported or malformed URL", str(caught.exception))
+
+    def test_conditional_headers_reject_newlines(self) -> None:
+        opener = FakeOpener()
+        with self.assertRaises(HttpError):
+            HttpClient(opener=opener).get(RELEASE_URL, etag='"v1"\r\nX-Secret: yes')
+        with self.assertRaises(HttpError):
+            HttpClient(opener=opener).get(RELEASE_URL, last_modified="today\nbad")
+        self.assertEqual(opener.requests, [])
+
+    def test_response_exceeding_the_overall_deadline_is_refused(self) -> None:
+        response = FakeHttpResponse(b"body")
+        deadline_clock = mock.Mock(side_effect=[0.0, 2.0])
+        with self.assertRaises(HttpError) as caught:
+            HttpClient(
+                HttpPolicy(deadline_seconds=1),
+                opener=FakeOpener(response),
+                deadline_clock=deadline_clock,
+            ).get(RELEASE_URL)
+        self.assertIn("exceeded the 1-second deadline", str(caught.exception))
+        self.assertEqual(response.read_sizes, [])
 
     def test_policy_rejects_unsafe_limits(self) -> None:
         for options in (
             {"timeout_seconds": 0},
+            {"deadline_seconds": 0},
             {"min_interval_seconds": float("inf")},
             {"max_response_bytes": 0},
             {"user_agent": " "},
+            {"user_agent": "agent\r\nX-Secret: yes"},
         ):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 HttpPolicy(**options)

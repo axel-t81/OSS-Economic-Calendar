@@ -1,8 +1,9 @@
 """Publisher-independent result collection, scheduling and reconciliation.
 
 Adapters are registered explicitly for exact indicators within a source release.
-The engine groups one reference period at a time, so every adapter call represents
-one publisher release and its rows can be validated and written atomically.
+The engine groups events by source release publication time, so every adapter
+call represents one publisher release and its rows can be validated and written
+atomically — including a release that publishes several reference periods.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from urllib.parse import urlsplit, urlunsplit
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import URLValidator
+from django.db import DatabaseError
 from django.db.models import Q
 from django.utils import timezone
 
@@ -64,6 +66,11 @@ class SourceResult:
     retrieved_at: datetime
     parser_version: str
     notes: str = ""
+
+    def __post_init__(self) -> None:
+        # Materialize once so coverage validation cannot consume a generator
+        # before record_results sees an empty release.
+        object.__setattr__(self, "results", tuple(self.results))
 
 
 @dataclass(frozen=True)
@@ -219,7 +226,8 @@ class Collector:
                     collection_state__next_attempt_at__lte=now,
                 )
             )
-        events = queryset.order_by("release_at", "indicator__name", "pk")
+        # Newest first so a fresh release is processed before old catch-up work.
+        events = queryset.order_by("-release_at", "indicator__name", "pk")
         return [event for event in events if self.registry.for_event(event) is not None]
 
     def run(
@@ -235,9 +243,7 @@ class Collector:
         events = self.eligible_events(
             reconcile=reconcile, now=now, event_id=event_id, indicator=indicator
         )
-        results = tuple(
-            self._run_release(work, now=now, dry_run=dry_run) for work in self._work(events)
-        )
+        results = tuple(self._run_release(work, dry_run=dry_run) for work in self._work(events))
         reconciliation_recorded = (
             reconcile and event_id is None and indicator is None and not dry_run
         )
@@ -250,20 +256,22 @@ class Collector:
         )
 
     def _work(self, events: Sequence[Event]) -> list[_Work]:
-        grouped: dict[tuple[str, str, date], _Work] = {}
+        grouped: dict[tuple[str, str, datetime], _Work] = {}
         for event in events:
             registration = self.registry.for_event(event)
             if registration is None:
                 continue
+            # One publication instant is one source release. Reference periods
+            # may differ within it (for example monthly and quarterly CPI).
             key = (
                 registration.source,
                 registration.source_release,
-                event.reference_period,
+                event.release_at,
             )
             grouped.setdefault(key, _Work(registration, [])).events.append(event)
         return list(grouped.values())
 
-    def _run_release(self, work: _Work, *, now: datetime, dry_run: bool) -> ReleaseResult:
+    def _run_release(self, work: _Work, *, dry_run: bool) -> ReleaseResult:
         events = tuple(work.events)
         adapter = work.registration.adapter
         try:
@@ -278,12 +286,14 @@ class Collector:
                 dry_run=dry_run,
             )
             return ReleaseResult(work.registration, events, changes=report.changes)
+        except DatabaseError:
+            # A database contention/error is not a publisher failure and must not
+            # consume the release's bounded retry budget.
+            raise
         except Exception as exc:
-            return self._failed_release(work, exc, now=now, dry_run=dry_run)
+            return self._failed_release(work, exc, dry_run=dry_run)
 
-    def _failed_release(
-        self, work: _Work, exc: Exception, *, now: datetime, dry_run: bool
-    ) -> ReleaseResult:
+    def _failed_release(self, work: _Work, exc: Exception, *, dry_run: bool) -> ReleaseResult:
         diagnostic = _diagnostic(exc)
         events = tuple(work.events)
         states = {
@@ -305,11 +315,11 @@ class Collector:
             diagnostic,
         )
         if not dry_run:
-            next_attempts = {}
+            delays = {}
             for event in events:
                 failed_before = attempt_counts[event.pk] - 1
-                next_attempts[event.pk] = (
-                    now + self.retry_delays[failed_before]
+                delays[event.pk] = (
+                    self.retry_delays[failed_before]
                     if failed_before < len(self.retry_delays)
                     else None
                 )
@@ -319,8 +329,7 @@ class Collector:
                     source_url=work.registration.adapter.source_url,
                     parser_version=work.registration.adapter.parser_version,
                     error=diagnostic,
-                    next_attempt_at=None,
-                    next_attempts=next_attempts,
+                    next_attempt_delays=delays,
                 )
             except Exception as bookkeeping_error:
                 # Keep independent releases isolated without exposing database
@@ -402,6 +411,10 @@ def _diagnostic(exc: Exception) -> str:
         text = f"unexpected {type(exc).__name__} from adapter"
     text = " ".join(text.split())
     text = _url_in_text.sub(_redact_url, text)
+    if not text:
+        # record_failure rejects a blank error; without a fallback the retry
+        # transition would be lost and the event would be retried every tick.
+        text = f"adapter failed without details ({type(exc).__name__})"
     return text[:1000]
 
 

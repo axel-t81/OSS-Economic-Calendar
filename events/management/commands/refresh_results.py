@@ -1,5 +1,6 @@
 """Collect due publisher results or run the independent daily reconciliation."""
 
+import logging
 import time
 
 from django.core.management.base import BaseCommand, CommandError
@@ -14,6 +15,8 @@ from events.collector import (
     reconciliation_due,
 )
 from events.services import describe_changes
+
+logger = logging.getLogger(__name__)
 
 
 class Command(BaseCommand):
@@ -123,10 +126,22 @@ class Command(BaseCommand):
             try:
                 while True:
                     now = timezone.now()
-                    if reconciliation_due(now):
-                        self._execute(collector, reconcile=True, now=now)
-                    self._execute(collector, now=now, quiet_empty=True)
-                    close_old_connections()
+                    try:
+                        if reconciliation_due(now):
+                            self._execute(collector, reconcile=True, now=now)
+                        self._execute(collector, now=now, quiet_empty=True)
+                    except Exception as exc:
+                        # A transient database or adapter error must not kill the
+                        # always-on runner; keep the type only out of diagnostics.
+                        logger.error("Collector tick failed: %s", type(exc).__name__)
+                        self.stderr.write(
+                            self.style.ERROR(
+                                f"Collector tick failed ({type(exc).__name__}); "
+                                "will retry on the next interval."
+                            )
+                        )
+                    finally:
+                        close_old_connections()
                     time.sleep(RUN_INTERVAL_SECONDS)
             except KeyboardInterrupt:
                 self.stdout.write("Collector runner stopped.")
