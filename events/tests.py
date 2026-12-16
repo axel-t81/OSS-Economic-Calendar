@@ -2,6 +2,7 @@
 
 import tempfile
 import urllib.error
+import urllib.request
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from io import BytesIO, StringIO
@@ -2211,17 +2212,83 @@ class HttpClientTests(TestCase):
             HttpClient(opener=opener).get(RELEASE_URL, last_modified="today\nbad")
         self.assertEqual(opener.requests, [])
 
-    def test_response_exceeding_the_overall_deadline_is_refused(self) -> None:
+    def test_request_exceeding_the_overall_deadline_before_open_is_refused(self) -> None:
         response = FakeHttpResponse(b"body")
+        opener = FakeOpener(response)
         deadline_clock = mock.Mock(side_effect=[0.0, 2.0])
         with self.assertRaises(HttpError) as caught:
             HttpClient(
                 HttpPolicy(deadline_seconds=1),
-                opener=FakeOpener(response),
+                opener=opener,
                 deadline_clock=deadline_clock,
             ).get(RELEASE_URL)
         self.assertIn("exceeded the 1-second deadline", str(caught.exception))
+        self.assertEqual(opener.requests, [])
         self.assertEqual(response.read_sizes, [])
+
+    def test_response_setup_past_the_deadline_is_refused(self) -> None:
+        response = FakeHttpResponse(status=304)
+        opener = FakeOpener(response)
+        deadline_clock = mock.Mock(side_effect=[0.0, 0.0, 2.0])
+        with self.assertRaises(HttpError) as caught:
+            HttpClient(
+                HttpPolicy(deadline_seconds=1),
+                opener=opener,
+                deadline_clock=deadline_clock,
+            ).get(RELEASE_URL)
+        self.assertIn("Response from", str(caught.exception))
+        self.assertIn("exceeded the 1-second deadline", str(caught.exception))
+        self.assertEqual(len(opener.requests), 1)
+        self.assertEqual(response.read_sizes, [])
+
+    def test_body_reading_past_the_deadline_is_refused(self) -> None:
+        response = FakeHttpResponse(b"body")
+        opener = FakeOpener(response)
+        deadline_clock = mock.Mock(side_effect=[0.0, 0.0, 0.0, 2.0])
+        with self.assertRaises(HttpError) as caught:
+            HttpClient(
+                HttpPolicy(deadline_seconds=1),
+                opener=opener,
+                deadline_clock=deadline_clock,
+            ).get(RELEASE_URL)
+        self.assertIn("Response from", str(caught.exception))
+        self.assertEqual(len(opener.requests), 1)
+        self.assertEqual(response.read_sizes, [])
+
+    def test_open_timeout_is_bounded_by_the_remaining_deadline(self) -> None:
+        response = FakeHttpResponse(b"ok")
+        opener = FakeOpener(response)
+        deadline_clock = mock.Mock(side_effect=[0.0, 7.0, 7.0, 7.0, 7.0])
+        result = HttpClient(
+            HttpPolicy(timeout_seconds=15, deadline_seconds=10),
+            opener=opener,
+            deadline_clock=deadline_clock,
+        ).get(RELEASE_URL)
+        self.assertEqual(opener.timeouts, [3.0])
+        self.assertEqual(result.body, b"ok")
+
+    def test_redirect_handler_uses_the_remaining_deadline(self) -> None:
+        from .http import _DeadlineRedirectHandler
+
+        handler = _DeadlineRedirectHandler()
+        request = urllib.request.Request(RELEASE_URL)
+        request.timeout = 15
+        request._collector_deadline = 10.0
+        request._collector_deadline_clock = lambda: 7.0
+        new = handler.redirect_request(
+            request, BytesIO(b""), 302, "Found", {}, "https://example.org/next"
+        )
+        self.assertEqual(request.timeout, 3.0)
+        self.assertEqual(new._collector_deadline, 10.0)
+
+        expired = urllib.request.Request(RELEASE_URL)
+        expired.timeout = 15
+        expired._collector_deadline = 10.0
+        expired._collector_deadline_clock = lambda: 11.0
+        with self.assertRaises(HttpError):
+            handler.redirect_request(
+                expired, BytesIO(b""), 302, "Found", {}, "https://example.org/next"
+            )
 
     def test_policy_rejects_unsafe_limits(self) -> None:
         for options in (

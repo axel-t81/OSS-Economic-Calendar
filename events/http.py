@@ -74,6 +74,30 @@ class HttpResponse:
         object.__setattr__(self, "headers", MappingProxyType(dict(self.headers)))
 
 
+class _DeadlineRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Keep urllib redirect hops within the request's overall deadline."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        deadline = getattr(req, "_collector_deadline", None)
+        clock = getattr(req, "_collector_deadline_clock", None)
+        if deadline is not None and clock is not None:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise HttpError(
+                    f"Request to {_safe_url(req.full_url)} exceeded the request deadline"
+                )
+            current_timeout = getattr(req, "timeout", None)
+            if isinstance(current_timeout, (int, float)):
+                req.timeout = min(current_timeout, remaining)
+            else:
+                req.timeout = remaining
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and deadline is not None:
+            new._collector_deadline = deadline
+            new._collector_deadline_clock = clock
+        return new
+
+
 class HttpClient:
     """Fetch URLs with per-client pacing and bounded, streamed body reads."""
 
@@ -88,7 +112,7 @@ class HttpClient:
     ) -> None:
         self.policy = policy if policy is not None else HttpPolicy()
         if opener is None:
-            self._open = urllib.request.urlopen
+            self._open = urllib.request.build_opener(_DeadlineRedirectHandler()).open
         elif callable(opener):
             self._open = opener
         else:
@@ -124,8 +148,11 @@ class HttpClient:
 
         self._wait_for_turn()
         deadline = self._deadline_clock() + self.policy.deadline_seconds
+        timeout = self._remaining_timeout(deadline, url)
+        request._collector_deadline = deadline
+        request._collector_deadline_clock = self._deadline_clock
         try:
-            with self._open(request, timeout=self.policy.timeout_seconds) as response:
+            with self._open(request, timeout=timeout) as response:
                 return self._read_response(response, url, deadline)
         except urllib.error.HTTPError as exc:
             if exc.code == 304:
@@ -140,6 +167,22 @@ class HttpClient:
         except (urllib.error.URLError, HTTPException, OSError) as exc:
             # Network exception messages can contain credentials embedded in URLs.
             raise HttpError(f"Request to {_safe_url(url)} failed ({type(exc).__name__})") from exc
+
+    def _remaining_timeout(self, deadline: float, url: str) -> float:
+        remaining = deadline - self._deadline_clock()
+        if remaining <= 0:
+            raise HttpError(
+                f"Request to {_safe_url(url)} exceeded the "
+                f"{self.policy.deadline_seconds:g}-second deadline"
+            )
+        return min(self.policy.timeout_seconds, remaining)
+
+    def _check_deadline(self, deadline: float, url: str) -> None:
+        if self._deadline_clock() > deadline:
+            raise HttpError(
+                f"Response from {_safe_url(url)} exceeded the "
+                f"{self.policy.deadline_seconds:g}-second deadline"
+            )
 
     def _wait_for_turn(self) -> None:
         now = self._clock()
@@ -156,6 +199,7 @@ class HttpClient:
         status = _response_status(response)
         url = _response_url(response, requested_url)
         _validate_url(url, final=True)
+        self._check_deadline(deadline, url)
         headers = _response_headers(response)
         if status == 304:
             return HttpResponse(
@@ -177,11 +221,7 @@ class HttpClient:
         read_chunk = getattr(response, "read1", None) or response.read
         body = bytearray()
         while True:
-            if self._deadline_clock() > deadline:
-                raise HttpError(
-                    f"Response from {_safe_url(url)} exceeded the "
-                    f"{self.policy.deadline_seconds:g}-second deadline"
-                )
+            self._check_deadline(deadline, url)
             # Read at most one byte beyond the remaining allowance. This detects
             # an oversized body without allocating an unbounded response buffer.
             read_size = min(_READ_CHUNK_BYTES, limit - len(body) + 1)
