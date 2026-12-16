@@ -10,7 +10,7 @@ their own — but never added, edited or deleted from here.
 
 from django.contrib import admin
 
-from .models import CollectionState, Event, FetchAttempt, Indicator, ResultRevision
+from .models import CollectionState, CollectorState, Event, FetchAttempt, Indicator, ResultRevision
 from .services import FieldChange, describe_changes
 
 
@@ -172,6 +172,11 @@ class ResultRevisionInline(AuditInline, admin.TabularInline):
     fields = readonly_fields = ("field", "old_value", "new_value")
     verbose_name = "value changed by this attempt"
     verbose_name_plural = "values changed by this attempt"
+
+
+@admin.register(CollectorState)
+class CollectorStateAdmin(AuditAdmin):
+    list_display = ("__str__", "last_reconciliation_at")
 
 
 @admin.register(FetchAttempt)

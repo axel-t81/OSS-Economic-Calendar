@@ -123,6 +123,20 @@ def event_label(indicator: Indicator, reference_period: date) -> str:
     return f"{indicator.name} · {label}"
 
 
+def reference_period_problem(indicator: Indicator, reference_period: date) -> str | None:
+    """Why a valid date is not aligned to the indicator's reporting period."""
+    if reference_period.day != 1:
+        return "reference_period must be the first day of the reference month"
+    if indicator.frequency == Indicator.Frequency.QUARTERLY and reference_period.month not in (
+        1,
+        4,
+        7,
+        10,
+    ):
+        return "reference_period must start a quarter (Jan/Apr/Jul/Oct) for a quarterly indicator"
+    return None
+
+
 def parse_decimal(field: str, value: object) -> tuple[Decimal | None, str | None]:
     """(number, None) for a value the field can store, (None, error) otherwise.
 
@@ -442,6 +456,10 @@ def record_results(
             problems.append(indicator_problem)
             continue
         label = event_label(indicator, result.reference_period)
+        period_problem = reference_period_problem(indicator, result.reference_period)
+        if period_problem:
+            problems.append(f"{label}: {period_problem}")
+            continue
         if not indicator.is_active:
             problems.append(
                 f"{label}: '{indicator.name}' is inactive — the collector does not "

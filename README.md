@@ -87,6 +87,65 @@ re-running it with actuals filled in — updates in place instead of duplicating
 A blank cell never clears a stored value. Nothing is written unless every row
 validates; `--dry-run` shows what would change.
 
+## Automated result collection
+
+`refresh_results` is the publisher-independent collection engine. **No production
+publisher adapters are registered yet**, so a default installation safely reports
+no eligible work. Publisher integrations explicitly register exact indicators and
+source releases; unregistered series remain on the manual CSV path above.
+
+Preview or process work due now:
+
+```bash
+uv run python manage.py refresh_results --dry-run
+uv run python manage.py refresh_results
+uv run python manage.py refresh_results --event-id 123 --dry-run
+uv run python manage.py refresh_results --indicator unemployment-rate --dry-run
+```
+
+The first attempt is due two elapsed minutes after `release_at`. Unavailable or
+malformed releases retry after 4, 8, 15, 30 and 60 minutes, then stop due-mode
+polling and wait for daily reconciliation. Attempt state is persisted, so a past
+retry is picked up after downtime. Successful writes preserve consensus and the
+release schedule, and one source release's indicator rows are written atomically.
+
+Run an independent reconciliation manually:
+
+```bash
+uv run python manage.py refresh_results --reconcile --dry-run
+uv run python manage.py refresh_results --reconcile
+```
+
+Reconciliation checks every registered released event with a missing actual, plus
+the recent revision window (45 days by default). The foreground runner checks due
+work every minute and automatically starts reconciliation at 03:00 Sydney time,
+including after downtime:
+
+```bash
+uv run python manage.py refresh_results --run
+```
+
+`--run` cannot be combined with one-shot modes or filters. A filtered reconciliation
+does not mark the global daily sweep complete. The runner holds a non-blocking lock
+beside the SQLite database for its lifetime; a second invocation prints
+`Collector already running; no work performed.` and exits without fetching or writing.
+
+For a production invocation, select production settings explicitly and supply their
+normal environment contract (`DJANGO_SECRET_KEY`, `DJANGO_ALLOWED_HOSTS`, and the
+persistent `DJANGO_DB_PATH`):
+
+```bash
+DJANGO_SETTINGS_MODULE=config.settings.production uv run python manage.py refresh_results --run
+```
+
+Normal output lists each updated/unchanged event and finishes with a release/event
+summary. Failures include the source release, event IDs, attempt counts and a bounded
+diagnostic; response bodies, credentials and arbitrary exception payloads are not
+logged. Inspect `Collection state`, `Fetch attempts` and `Result revisions` in the
+Django admin for persistent diagnostics and old/new value evidence. Future adapters
+can use `events.http.HttpClient` for timeouts, request pacing, response-size limits
+and conditional requests without moving publisher parsing into the scheduler.
+
 ## Environment variables
 
 Development works out of the box with sensible defaults (console email backend,

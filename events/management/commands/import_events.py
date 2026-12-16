@@ -23,7 +23,12 @@ from django.db import transaction
 from django.utils import timezone
 
 from events.models import Indicator
-from events.services import describe_changes, parse_decimal, upsert_event
+from events.services import (
+    describe_changes,
+    parse_decimal,
+    reference_period_problem,
+    upsert_event,
+)
 
 COLUMNS = (
     "indicator",
@@ -39,7 +44,6 @@ REQUIRED_COLUMNS = ("indicator", "reference_period", "release_at")
 NUMERIC_COLUMNS = ("actual", "previous", "consensus")
 PERIOD_FORMAT = "%Y-%m-%d"
 RELEASE_FORMAT = "%Y-%m-%d %H:%M"
-QUARTER_START_MONTHS = (1, 4, 7, 10)
 
 
 @dataclass
@@ -68,16 +72,9 @@ def parse_row(
         reference_period = datetime.strptime(cells["reference_period"], PERIOD_FORMAT).date()
     except ValueError:
         return None, "reference_period must be YYYY-MM-DD"
-    if reference_period.day != 1:
-        return None, "reference_period must be the first day of the reference month"
-    if (
-        indicator.frequency == Indicator.Frequency.QUARTERLY
-        and reference_period.month not in QUARTER_START_MONTHS
-    ):
-        return (
-            None,
-            "reference_period must start a quarter (Jan/Apr/Jul/Oct) for a quarterly indicator",
-        )
+    period_problem = reference_period_problem(indicator, reference_period)
+    if period_problem:
+        return None, period_problem
     try:
         # Wall time as published, interpreted in the project time zone (Sydney) —
         # the same reading the admin gives a typed release time.
