@@ -14,13 +14,16 @@ from ..collector import CollectionFetchError
 from ..http import HttpClient, HttpError, HttpResponse
 
 _NUMBER = re.compile(r"^[+-]?(?:\d+(?:,\d{3})*|\d*)(?:\.\d+)?$")
+_DASHES = str.maketrans(
+    {character: "-" for character in "\u2010\u2011\u2012\u2013\u2014\u2015\u2212"}
+)
 
 
 def text(value: object) -> str:
     """Normalize publisher text without throwing away meaningful minus signs."""
     source = "" if value is None else str(value)
-    normalized = unicodedata.normalize("NFKC", source)
-    return " ".join(normalized.replace("−", "-").replace("–", "-").split())
+    normalized = unicodedata.normalize("NFKC", source).translate(_DASHES)
+    return " ".join(normalized.split())
 
 
 def number(value: object, *, context: str) -> Decimal:
