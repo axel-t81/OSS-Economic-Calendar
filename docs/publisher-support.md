@@ -67,14 +67,61 @@ The Financial Aggregates rows are returned as one atomic source-release result.
 Commodity evidence includes both current and prior release URLs when previous is
 filled. Cash-rate evidence likewise retains the preceding statement URL when used.
 
+## Westpac–Melbourne Institute
+
+| Source release | Exact supported indicators | Publisher mapping and evidence |
+| --- | --- | --- |
+| Westpac-Melbourne Institute Survey of Consumer Sentiment | `Westpac-Melbourne Institute Consumer Sentiment Index` | The stable Consumer Sentiment topic embeds Westpac's article-aggregator index. The adapter follows a discovered non-video article for the scheduled publication date (allowing a short delay), then validates the reference month in the article's unique lead paragraph. Current and previous index levels must both be printed explicitly, including variants such as `from an extremely weak 78.2 in November`; a missing previous level stays blank rather than being derived from the percentage movement. |
+
+The topic's unrelated latest-article cards are not treated as Consumer Sentiment results, and no
+article slug, PDF name, pagination URL, or private API endpoint is constructed. An inaccessible,
+unreadable, delayed, or ambiguous index fails with a diagnostic and remains on the manual CSV path.
+
+### Westpac Leading Index exclusion
+
+`Westpac-Melbourne Institute Leading Index of Economic Activity (MoM)` is deliberately **not
+registered**. Westpac's current Leading Index release describes a **six-month annualised growth
+rate**, indicating likely activity relative to trend three to nine months ahead. That is not the
+catalogue's month-on-month percentage measure. The annualised current/previous values and their
+month-to-month difference must not be inserted as MoM actuals. Continue maintaining this indicator
+through reviewed CSV batches unless the publisher and catalogue bases are explicitly reconciled.
+
+## ANZ–Indeed
+
+| Source release | Exact supported indicators | Publisher mapping and evidence |
+| --- | --- | --- |
+| ANZ-Indeed Australian Job Ads | `ANZ-Indeed Australian Job Ads (MoM)` | The adapter follows ANZ's media archive to its discovered year index and Job Advertisements article cards. The article must match the archive publication date and reference month. Only the headline seasonally adjusted month-on-month movement is collected; trend MoM and headline/trend annual changes are separate and are never substituted. Previous is the explicitly printed revised prior-month headline movement, including both `upwardly revised … fall` and `increase was revised up …` wording. Qualitative text such as `broadly unchanged` is not numeric zero and leaves previous blank. |
+
+Repeated standfirst text is deduplicated by value. ANZ currently has two archive URLs carrying the
+same June 2026 article; same-day candidates are all read and accepted only when their actual and
+previous observations agree. Conflicting content, changed card/article markup, a missing year link,
+or a delayed article fails closed. No inconsistent article slug or load-more endpoint is guessed.
+Manual CSV import remains the fallback for inaccessible or unsupported material.
+
+## Australian Industry Group
+
+| Source release | Exact supported indicators | Publisher mapping and evidence |
+| --- | --- | --- |
+| Australian Industry Index | `Australian Industry Index`; `Australian Performance of Construction Index` | One current-month HTML page supplies both levels: the Australian Industry Index® and Australian PCI® (Construction), in points on the release's seasonally adjusted basis. Negative levels remain negative and monthly point movements are not mistaken for levels. The two scheduled rows are returned together and written atomically; a narrow single-indicator collection is also supported. |
+
+The page does not print prior-month levels, so automated `previous` values remain blank and existing
+stored values are not cleared. In particular, subtracting a point movement can disagree with the
+prior month's first print and is forbidden. The landing page exposes only the current month, not a
+monthly archive; a wrong-period page therefore fails rather than updating an older event. The
+adapter reads only that HTML release and never constructs a PDF or historical report URL.
+Historical or inaccessible releases remain maintainable through the manual CSV importer.
+
 ## Deterministic fixtures and verification
 
-The small fixtures in `events/fixtures/abs/` and `events/fixtures/rba/` retain only
-the publisher markup or workbook cells needed by the parsers. They are derived from
-verified ABS/RBA release pages, not third-party calendars. Tests use in-memory HTTP
-responses; the normal test suite never contacts a publisher.
+The small fixtures in `events/fixtures/abs/`, `events/fixtures/rba/`,
+`events/fixtures/westpac/`, `events/fixtures/anz/`, and `events/fixtures/ai_group/`
+retain only the publisher markup or workbook cells needed by the parsers. They are derived from
+verified publisher release pages, not third-party calendars. Tests use in-memory HTTP responses;
+the normal test suite never contacts a publisher.
 
 The tests cover current and previous values, revision evidence, duplicate runs,
 consensus preservation, blank-never-clears behavior, multi-indicator rollback,
 missing/delayed pages and downloads, malformed markup, period and unit/basis
-mismatches, quarter-month CPI, year-boundary navigation, and exact registry timing.
+mismatches, quarter-month CPI, year-boundary navigation, ANZ seasonally adjusted
+headline versus trend/annual wording and duplicate archive articles, Westpac
+current/previous lead text, Ai Group negative levels, and exact registry timing.

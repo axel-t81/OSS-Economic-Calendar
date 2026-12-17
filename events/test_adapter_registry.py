@@ -8,7 +8,13 @@ from django.utils import timezone
 
 from .adapters.abs import EXCLUDED_INDICATORS as ABS_EXCLUDED
 from .adapters.abs import SUPPORTED_INDICATORS as ABS_SUPPORTED
+from .adapters.ai_group import EXCLUDED_INDICATORS as AI_GROUP_EXCLUDED
+from .adapters.ai_group import SUPPORTED_INDICATORS as AI_GROUP_SUPPORTED
+from .adapters.anz import EXCLUDED_INDICATORS as ANZ_EXCLUDED
+from .adapters.anz import SUPPORTED_INDICATORS as ANZ_SUPPORTED
 from .adapters.rba import SUPPORTED_INDICATORS as RBA_SUPPORTED
+from .adapters.westpac import EXCLUDED_INDICATORS as WESTPAC_EXCLUDED
+from .adapters.westpac import SUPPORTED_INDICATORS as WESTPAC_SUPPORTED
 from .collector import Collector, adapter_registry
 from .models import Event, Indicator
 
@@ -18,16 +24,34 @@ class ProductionAdapterRegistryTests(TestCase):
     def setUpTestData(cls) -> None:
         management.call_command("seed_indicators", verbosity=0)
 
-    def test_registry_exactly_matches_the_published_abs_rba_support_matrix(self) -> None:
-        expected = {
-            (Indicator.Source.ABS, release, name)
-            for release, names in ABS_SUPPORTED.items()
-            for name in names
-        } | {
-            (Indicator.Source.RBA, release, name)
-            for release, names in RBA_SUPPORTED.items()
-            for name in names
-        }
+    def test_registry_exactly_matches_the_published_support_matrix(self) -> None:
+        expected = (
+            {
+                (Indicator.Source.ABS, release, name)
+                for release, names in ABS_SUPPORTED.items()
+                for name in names
+            }
+            | {
+                (Indicator.Source.RBA, release, name)
+                for release, names in RBA_SUPPORTED.items()
+                for name in names
+            }
+            | {
+                (Indicator.Source.WESTPAC_MI, release, name)
+                for release, names in WESTPAC_SUPPORTED.items()
+                for name in names
+            }
+            | {
+                (Indicator.Source.ANZ, release, name)
+                for release, names in ANZ_SUPPORTED.items()
+                for name in names
+            }
+            | {
+                (Indicator.Source.AI_GROUP, release, name)
+                for release, names in AI_GROUP_SUPPORTED.items()
+                for name in names
+            }
+        )
         registered = set()
         for indicator in Indicator.objects.all():
             candidate = Event(
@@ -50,7 +74,26 @@ class ProductionAdapterRegistryTests(TestCase):
         self.assertEqual(supported | excluded, catalogue)
         self.assertTrue(all(reason for names in ABS_EXCLUDED.values() for reason in names.values()))
 
-    def test_every_supported_abs_rba_event_enters_the_queue_at_plus_two_minutes(self) -> None:
+    def test_every_cal22_catalogue_indicator_is_explicitly_supported_or_excluded(self) -> None:
+        cases = (
+            (Indicator.Source.WESTPAC_MI, WESTPAC_SUPPORTED, WESTPAC_EXCLUDED),
+            (Indicator.Source.ANZ, ANZ_SUPPORTED, ANZ_EXCLUDED),
+            (Indicator.Source.AI_GROUP, AI_GROUP_SUPPORTED, AI_GROUP_EXCLUDED),
+        )
+        for source, support, exclusions in cases:
+            with self.subTest(source=source):
+                supported = {name for names in support.values() for name in names}
+                excluded = {name for names in exclusions.values() for name in names}
+                catalogue = set(
+                    Indicator.objects.filter(source=source).values_list("name", flat=True)
+                )
+                self.assertFalse(supported & excluded)
+                self.assertEqual(supported | excluded, catalogue)
+                self.assertTrue(
+                    all(reason for names in exclusions.values() for reason in names.values())
+                )
+
+    def test_every_supported_event_enters_the_queue_at_plus_two_minutes(self) -> None:
         now = timezone.now()
         released_at = now - timedelta(minutes=2)
         expected = set()

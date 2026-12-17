@@ -1,0 +1,138 @@
+"""Ai Group Australian Industry Index and construction levels from one HTML release."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from datetime import date
+from decimal import Decimal
+from urllib.parse import urlsplit
+
+from bs4 import BeautifulSoup
+
+from ..collector import AdapterRegistry, CollectionFetchError, SourceResult, adapter_registry
+from ..http import HttpClient
+from ..models import Event
+from ..services import PublisherResult
+from .base import PublisherClient, number, retrieved_at, text
+from .html_common import month_label, month_name, single_period
+
+AI_GROUP_HOST = "www.australianindustrygroup.com.au"
+AI_GROUP_ROOT = f"https://{AI_GROUP_HOST}"
+INDEX_URL = f"{AI_GROUP_ROOT}/news-insights/research-economics/australian-industry-index/"
+AII_RELEASE = "Australian Industry Index"
+INDUSTRY_INDEX = "Australian Industry Index"
+CONSTRUCTION_INDEX = "Australian Performance of Construction Index"
+SUPPORTED_INDICATORS = {AII_RELEASE: frozenset({INDUSTRY_INDEX, CONSTRUCTION_INDEX})}
+EXCLUDED_INDICATORS: dict[str, dict[str, str]] = {}
+
+_NUMERIC = r"[+-]?\d+(?:\.\d+)?"
+_DIRECTION = r"(?:fell|rose|lifted|recovered|increased|decreased|declined)"
+
+
+class AustralianIndustryIndexAdapter:
+    """Return both current levels from one release; point changes are not previous levels."""
+
+    source_url = INDEX_URL
+    parser_version = "ai-group-industry-index-v1"
+
+    def __init__(self, *, client: HttpClient | None = None) -> None:
+        self.publisher = PublisherClient(AI_GROUP_HOST, client=client)
+
+    def collect(self, events: Sequence[Event]) -> SourceResult:
+        period = single_period(events, SUPPORTED_INDICATORS[AII_RELEASE])
+        page, response = self.publisher.html(self.source_url)
+        self._validate_release(page, response.url, period)
+        requested_names = {event.indicator.name for event in events}
+        levels = {name: _read_level(page, period, name) for name in requested_names}
+        results = []
+        for event in events:
+            name = event.indicator.name
+            results.append(
+                PublisherResult(
+                    event.indicator,
+                    period,
+                    actual=levels[name],
+                    previous=None,
+                    evidence=(
+                        f"Current release: {response.url}; {_series_label(name)} level for "
+                        f"{month_name(period)}, in points on the release's seasonally adjusted "
+                        "basis. No previous level is printed; the monthly point movement is not "
+                        "used to derive one, so previous is left blank."
+                    ),
+                )
+            )
+        return SourceResult(
+            results,
+            response.url,
+            retrieved_at(response),
+            self.parser_version,
+            notes=(
+                "Australian Industry Index and Australian PCI (Construction) levels are read "
+                "from the same current-month HTML release and returned together when scheduled "
+                "together. Negative levels remain negative. Monthly point movements are not "
+                "converted into previous levels."
+            ),
+        )
+
+    def _validate_release(self, page: BeautifulSoup, response_url: str, period: date) -> None:
+        expected_title = (
+            f"Australian Industry Group Australian Industry Index - {month_label(period)}"
+        )
+        if page.title is None or text(page.title.get_text(" ")) != expected_title:
+            raise CollectionFetchError(
+                f"Ai Group page title is not the {month_label(period)} Industry Index release"
+            )
+        canonical = page.find_all("link", rel="canonical")
+        if len(canonical) != 1 or not canonical[0].get("href"):
+            raise CollectionFetchError("Ai Group release has no unambiguous canonical URL")
+        canonical_url = self.publisher.url(response_url, canonical[0]["href"])
+        if urlsplit(canonical_url).path != urlsplit(self.source_url).path:
+            raise CollectionFetchError("Ai Group canonical URL is not the Industry Index page")
+
+
+def _series_label(name: str) -> str:
+    if name == INDUSTRY_INDEX:
+        return "Australian Industry Index®"
+    if name == CONSTRUCTION_INDEX:
+        return "Australian PCI® (Construction)"
+    raise CollectionFetchError("Ai Group adapter received an unsupported series")
+
+
+def _read_level(page: BeautifulSoup, period: date, name: str) -> Decimal:
+    current = month_name(period)
+    if name == INDUSTRY_INDEX:
+        pattern = re.compile(
+            rf"^The Australian Industry Index(?:®)? {_DIRECTION}(?: by)? {_NUMERIC} points "
+            rf"in {current} to(?: end the year at)? (?P<level>{_NUMERIC}) "
+            r"on a seasonally adjusted basis\.$"
+        )
+    elif name == CONSTRUCTION_INDEX:
+        pattern = re.compile(
+            rf"^The Australian PCI(?:®)? \(Construction\) {_DIRECTION}(?: by)? {_NUMERIC} "
+            rf"points to (?P<level>{_NUMERIC}) in {current}"
+            r"(?: but was still in (?:contraction|expansion))?\.$"
+        )
+    else:
+        raise CollectionFetchError("Ai Group adapter received an unsupported series")
+    matches = []
+    for item in page.find_all("li"):
+        match = pattern.fullmatch(text(item.get_text(" ")))
+        if match is not None:
+            matches.append(match)
+    if len(matches) != 1:
+        raise CollectionFetchError(
+            f"expected one {_series_label(name)} level for {current} {period.year}"
+        )
+    return number(matches[0].group("level"), context=f"{_series_label(name)} level")
+
+
+def register_adapters(
+    registry: AdapterRegistry = adapter_registry, *, client: HttpClient | None = None
+) -> None:
+    registry.register(
+        source="ai_group",
+        source_release=AII_RELEASE,
+        indicators=SUPPORTED_INDICATORS[AII_RELEASE],
+        adapter=AustralianIndustryIndexAdapter(client=client),
+    )
