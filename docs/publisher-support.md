@@ -111,11 +111,48 @@ monthly archive; a wrong-period page therefore fails rather than updating an old
 adapter reads only that HTML release and never constructs a PDF or historical report URL.
 Historical or inaccessible releases remain maintainable through the manual CSV importer.
 
+## National Australia Bank
+
+| Source release | Exact supported indicators | Publisher mapping and evidence |
+| --- | --- | --- |
+| NAB Monthly Business Survey | `NAB Business Conditions`; `NAB Business Confidence` | One article-linked survey PDF supplies both signed index levels. The adapter requires the survey title/reference month and matching release or embargo date, Australia/national scope, the seasonally adjusted data note, and exactly one `Table 1: Key Monthly Business Survey Statistics` caption. Within that table it validates the three monthly column headers, each requested `Business conditions` / `Business confidence` row, and `Net balance` units. Actual is the current reference-month column; previous is the immediately preceding column in the **current** table, including any revision or rounding. Neither value is derived from narrative point changes or an earlier report's first print. |
+
+The economic-commentary index supplies the article URL and the article supplies the full-report URL.
+No numeric prefix, abbreviated month, revision suffix, or other PDF filename is constructed. The two
+scheduled rows are returned together and written atomically; a narrow one-indicator collection parses
+only that requested row. The stored source is the discovered PDF on NAB's validated `www.nab.com.au`
+or `news.nab.com.au` host, with retrieval time, parser version, article URL, and Table 1 evidence.
+
+NAB's visible index is incomplete and its load-more mechanism is not assumed to be an archive API.
+Publisher access restrictions, an undiscoverable current article, an inaccessible PDF, or table text
+that cannot be aligned unambiguously all fail closed. In those cases retain reviewed manual CSV
+maintenance; the collector must not guess a document URL or substitute narrative, state, trend, or
+non-seasonally-adjusted figures.
+
+## Cotality
+
+| Source release | Exact supported indicators | Publisher mapping and evidence |
+| --- | --- | --- |
+| Cotality Home Value Index | `Cotality Home Value Index (MoM)` | The adapter follows real insights article cards and discovered pagination, validates the article's `datePublished`, then follows its full-report link on `discover.cotality.com`. The PDF cover month is the publication month and must be one month after the reference month; its `Index results as at …` date and embargo date/time must agree with the scheduled event. Actual is the `National` row under the opening dwellings table's `Month` / `Quarter` / `Annual` / `Total return` / `Median value` headers, cross-checked to the article's national HVI headline. City, combined, quarterly, annual, total-return, yield, median-value, and trend measures are not aliases. |
+
+Previous is the prior reference month's **original vintage** in the PDF's `Prior month level of
+revision` chart. The chart's ordered Australia/geography arrays and previous/current vintage labels
+are validated so the revised current vintage cannot be substituted. If that explicit original value
+is absent or unreadable, actual remains collectible and previous stays blank; the shared upsert never
+clears an existing stored previous value. No value is calculated from the printed revision delta.
+
+Article slugs, archive query parameters, HubSpot paths, and `FINAL` report filenames are never
+constructed. An unavailable or ambiguous discovery path, access restriction, embargo/reference-date
+inconsistency, article/PDF mismatch, or ambiguous national table fails closed to reviewed manual CSV
+maintenance. The stored source is the discovered PDF, with concise article, national-table, and
+vintage evidence rather than retained document content.
+
 ## Deterministic fixtures and verification
 
 The small fixtures in `events/fixtures/abs/`, `events/fixtures/rba/`,
-`events/fixtures/westpac/`, `events/fixtures/anz/`, and `events/fixtures/ai_group/`
-retain only the publisher markup or workbook cells needed by the parsers. They are derived from
+`events/fixtures/westpac/`, `events/fixtures/anz/`, `events/fixtures/ai_group/`,
+`events/fixtures/nab/`, and `events/fixtures/cotality/` retain only the publisher markup,
+workbook cells, or generated PDF table/chart text needed by the parsers. They are derived from
 verified publisher release pages, not third-party calendars. Tests use in-memory HTTP responses;
 the normal test suite never contacts a publisher.
 
@@ -125,4 +162,6 @@ missing/delayed pages and downloads, malformed markup, period and unit/basis
 mismatches, quarter-month CPI, year-boundary navigation, ANZ seasonally adjusted
 headline versus trend/annual wording and duplicate archive articles, Westpac
 current/previous lead text and observed wording variants, Ai Group negative levels
-and release-basis enforcement, and exact registry timing.
+and release-basis enforcement, NAB revised Table 1 previous values and atomic rollback,
+Cotality publication/reference-month differences and original-versus-revised vintages,
+document discovery/access failures, malformed PDFs, and exact registry timing.
