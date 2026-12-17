@@ -244,6 +244,32 @@ class DocumentPublisherAdapterTests(TestCase):
         self.assertEqual(source.parser_version, "cotality-home-value-index-v1")
         self.assertEqual(http.calls, [COTALITY_INDEX, COTALITY_ARTICLE, COTALITY_PDF])
 
+    def test_cotality_accepts_flat_month_with_explicit_zero(self) -> None:
+        http = document_pages()
+        http.set(
+            COTALITY_ARTICLE,
+            fixture("cotality/article.html").replace(
+                b"fell 1.7% in November.", b"was flat in November (0.0%)."
+            ),
+        )
+        http.set(
+            COTALITY_PDF,
+            fixture("cotality/december-2026.pdf").replace(b"National -1.7%", b"National 0.0%"),
+        )
+        result = HomeValueIndexAdapter(client=http).collect([self.cotality_event()]).results[0]
+        self.assertEqual((result.actual, result.previous), (Decimal("0.0"), Decimal("-1.2")))
+
+    def test_cotality_does_not_infer_zero_from_qualitative_flat_wording(self) -> None:
+        http = document_pages()
+        http.set(
+            COTALITY_ARTICLE,
+            fixture("cotality/article.html").replace(
+                b"fell 1.7% in November.", b"was flat in November."
+            ),
+        )
+        with self.assertRaisesRegex(CollectionFetchError, "one unambiguous Cotality HVI article"):
+            HomeValueIndexAdapter(client=http).collect([self.cotality_event()])
+
     def test_cotality_blank_previous_does_not_block_actual(self) -> None:
         http = document_pages()
         http.set(COTALITY_PDF, fixture("cotality/december-2026-no-previous.pdf"))

@@ -234,6 +234,19 @@ def _article_metadata(
         else:
             value = abs(value)
         observations.add(value)
+    flat_pattern = re.compile(
+        rf"Cotality(?:'|’)s national Home Value Index (?:was|remained) "
+        rf"(?:flat|unchanged) in {month_name(period)}\s*"
+        rf"\((?P<value>[+-]?\d+(?:\.\d+)?)%\)",
+        re.IGNORECASE,
+    )
+    for match in flat_pattern.finditer(page_text):
+        value = number(match.group("value"), context="Cotality article flat national movement")
+        if value != 0:
+            raise CollectionFetchError(
+                "Cotality flat/unchanged headline must print a zero movement"
+            )
+        observations.add(value)
     if not observations:
         return None
     if len(observations) != 1:
