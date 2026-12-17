@@ -71,7 +71,7 @@ filled. Cash-rate evidence likewise retains the preceding statement URL when use
 
 | Source release | Exact supported indicators | Publisher mapping and evidence |
 | --- | --- | --- |
-| Westpac-Melbourne Institute Survey of Consumer Sentiment | `Westpac-Melbourne Institute Consumer Sentiment Index` | The stable Consumer Sentiment topic embeds Westpac's article-aggregator index. The adapter follows a discovered non-video article for the scheduled publication date (allowing a short delay), then validates the reference month in the article's unique lead paragraph. Current and previous index levels must both be printed explicitly, including variants such as `from an extremely weak 78.2 in November`; a missing previous level stays blank rather than being derived from the percentage movement. |
+| Westpac-Melbourne Institute Survey of Consumer Sentiment | `Westpac-Melbourne Institute Consumer Sentiment Index` | The stable Consumer Sentiment topic embeds Westpac's article-aggregator index. The adapter only considers entries tagged `Australian Consumer Sentiment` (video/bulletin entries are excluded), follows a discovered article for the scheduled publication date (allowing a short delay), then validates the reference month in the article's lead paragraph. Lead wording observed in 2026 releases is supported, including current-first sentences (`rose ... to 83.5 in December from 78.2 in November`), month-first sentences (`fell heavily in December, declining ...`), `edged ... higher`, and previous-first sentences (`from 78.2 in November to 80.3 in December`). Current and previous index levels must be printed explicitly; a missing previous level stays blank rather than being derived from the percentage movement. |
 
 The topic's unrelated latest-article cards are not treated as Consumer Sentiment results, and no
 article slug, PDF name, pagination URL, or private API endpoint is constructed. An inaccessible,
@@ -90,7 +90,7 @@ through reviewed CSV batches unless the publisher and catalogue bases are explic
 
 | Source release | Exact supported indicators | Publisher mapping and evidence |
 | --- | --- | --- |
-| ANZ-Indeed Australian Job Ads | `ANZ-Indeed Australian Job Ads (MoM)` | The adapter follows ANZ's media archive to its discovered year index and Job Advertisements article cards. The article must match the archive publication date and reference month. Only the headline seasonally adjusted month-on-month movement is collected; trend MoM and headline/trend annual changes are separate and are never substituted. Previous is the explicitly printed revised prior-month headline movement, including both `upwardly revised … fall` and `increase was revised up …` wording. Qualitative text such as `broadly unchanged` is not numeric zero and leaves previous blank. |
+| ANZ-Indeed Australian Job Ads | `ANZ-Indeed Australian Job Ads (MoM)` | The adapter follows ANZ's media archive to its discovered year index and Job Advertisements article cards. The article must match the archive publication date and reference month. Only the headline seasonally adjusted month-on-month movement is collected; trend MoM and headline/trend annual changes are separate and are never substituted. Previous is the explicitly printed prior-month headline movement — revised or plain — using both `after`/`following` wording, e.g. `after an upwardly revised … rise`, `following a downwardly revised … decline`, or `increase was revised up … to`. The prior-month clause is read only within the same sentence as the headline, so a trend sentence's comparison (`after a 0.7 per cent fall`) is never misused. Qualitative text such as `broadly unchanged` is not numeric zero and leaves previous blank. |
 
 Repeated standfirst text is deduplicated by value. ANZ currently has two archive URLs carrying the
 same June 2026 article; same-day candidates are all read and accepted only when their actual and
@@ -102,7 +102,7 @@ Manual CSV import remains the fallback for inaccessible or unsupported material.
 
 | Source release | Exact supported indicators | Publisher mapping and evidence |
 | --- | --- | --- |
-| Australian Industry Index | `Australian Industry Index`; `Australian Performance of Construction Index` | One current-month HTML page supplies both levels: the Australian Industry Index® and Australian PCI® (Construction), in points on the release's seasonally adjusted basis. Negative levels remain negative and monthly point movements are not mistaken for levels. The two scheduled rows are returned together and written atomically; a narrow single-indicator collection is also supported. |
+| Australian Industry Index | `Australian Industry Index`; `Australian Performance of Construction Index` | One current-month HTML page supplies both levels: the Australian Industry Index® and Australian PCI® (Construction), in points on the release's seasonally adjusted basis. The release must explicitly state a seasonally adjusted basis for the page to be accepted, including narrow construction-only collections. Negative levels remain negative and monthly point movements are not mistaken for levels. The two scheduled rows are returned together and written atomically; a narrow single-indicator collection is also supported. |
 
 The page does not print prior-month levels, so automated `previous` values remain blank and existing
 stored values are not cleared. In particular, subtracting a point movement can disagree with the
@@ -124,4 +124,5 @@ consensus preservation, blank-never-clears behavior, multi-indicator rollback,
 missing/delayed pages and downloads, malformed markup, period and unit/basis
 mismatches, quarter-month CPI, year-boundary navigation, ANZ seasonally adjusted
 headline versus trend/annual wording and duplicate archive articles, Westpac
-current/previous lead text, Ai Group negative levels, and exact registry timing.
+current/previous lead text and observed wording variants, Ai Group negative levels
+and release-basis enforcement, and exact registry timing.

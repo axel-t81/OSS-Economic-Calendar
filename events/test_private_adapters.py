@@ -208,6 +208,35 @@ class PrivatePublisherAdapterTests(TestCase):
         self.assertEqual((result.actual, result.previous), (Decimal("83.5"), None))
         self.assertIn("previous left blank", result.evidence)
 
+    def test_westpac_accepts_observed_lead_wording_variants(self) -> None:
+        original = (
+            "The Westpac–Melbourne Institute Consumer Sentiment Index rose 6.7% "
+            "to 83.5 in December from an extremely weak 78.2 in November."
+        ).encode()
+        variants = (
+            "The Westpac–Melbourne Institute Consumer Sentiment Index edged 6.7% higher "
+            "to 83.5 in December from 78.2 in November.",
+            "The Westpac–Melbourne Institute Consumer Sentiment Index fell heavily in "
+            "December, declining 6.7% to 83.5 from 78.2 in November.",
+            "The Westpac Melbourne Institute Consumer Sentiment Index increased by 6.7%, "
+            "from 78.2 in November to 83.5 in December.",
+            "The Westpac–Melbourne Institute Consumer Sentiment Index rose 6.7 per cent "
+            "to 83.5 in December from 78.2 in November.",
+        )
+        event = self.westpac_event()
+        for sentence in variants:
+            with self.subTest(sentence=sentence):
+                http = private_pages()
+                http.set(
+                    WESTPAC_ARTICLE,
+                    fixture("westpac/december.html").replace(original, sentence.encode()),
+                )
+                result = ConsumerSentimentAdapter(client=http).collect([event])
+                self.assertEqual(
+                    (result.results[0].actual, result.results[0].previous),
+                    (Decimal("83.5"), Decimal("78.2")),
+                )
+
     def test_westpac_missing_delayed_and_ambiguous_articles_fail_without_guessing(self) -> None:
         event = self.westpac_event()
         with self.subTest("missing"):
@@ -376,6 +405,43 @@ class PrivatePublisherAdapterTests(TestCase):
         with self.assertRaisesRegex(CollectionFetchError, "revised previous-month wording"):
             JobAdsAdapter(client=http).collect([event])
 
+    def test_anz_parses_following_plain_prior_movement_and_ignores_trend_clause(self) -> None:
+        cases = (
+            (
+                "ANZ-Indeed Australian Job Ads fell 3.2 per cent month on month in November "
+                "following a downwardly revised 2.5 per cent month on month decline in October.",
+                Decimal("-2.5"),
+                "revised",
+            ),
+            (
+                "ANZ-Indeed Australian Job Ads fell by 3.2 percent month on month in November "
+                "following a strong 2.5 per cent month on month increase in October.",
+                Decimal("2.5"),
+                "prior-month movement",
+            ),
+            (
+                "ANZ-Indeed Australian Job Ads fell 3.2% m/m in November following a downwardly "
+                "revised 2.5% m/m decline in October. The trend series fell 0.4% m/m, after a "
+                "1.3% m/m fall in October.",
+                Decimal("-2.5"),
+                "revised",
+            ),
+        )
+        original = b"ANZ-Indeed Australian Job Ads fell 3.2% m/m in November."
+        event = self.anz_event()
+        for sentence, expected_previous, evidence in cases:
+            with self.subTest(sentence=sentence):
+                http = private_pages()
+                http.set(
+                    ANZ_DECEMBER,
+                    fixture("anz/december.html").replace(original, sentence.encode()),
+                )
+                result = JobAdsAdapter(client=http).collect([event]).results[0]
+                self.assertEqual(result.actual, Decimal("-3.2"))
+                self.assertEqual(result.previous, expected_previous)
+                self.assertIn(evidence, result.evidence)
+                self.assertNotEqual(result.previous, Decimal("-1.3"))
+
     def test_ai_group_reads_both_negative_levels_without_deriving_previous(self) -> None:
         http = private_pages()
         source = AustralianIndustryIndexAdapter(client=http).collect(self.ai_group_events())
@@ -415,7 +481,7 @@ class PrivatePublisherAdapterTests(TestCase):
                 "wrong basis",
                 b"seasonally adjusted",
                 b"original",
-                "expected one Australian Industry",
+                "does not state a seasonally adjusted basis",
             ),
             ("changed construction", b"-18.8", b"unavailable", "expected one Australian PCI"),
         ):
@@ -427,6 +493,39 @@ class PrivatePublisherAdapterTests(TestCase):
                 )
                 with self.assertRaisesRegex(CollectionFetchError, error):
                     AustralianIndustryIndexAdapter(client=http).collect(events)
+
+    def test_ai_group_single_construction_rejects_page_without_seasonal_basis(self) -> None:
+        http = private_pages()
+        http.set(
+            AI_GROUP_INDEX,
+            fixture("ai_group/november.html").replace(b"seasonally adjusted", b"original"),
+        )
+        construction = self.ai_group_events()[1]
+        with self.assertRaisesRegex(CollectionFetchError, "does not state a seasonally adjusted"):
+            AustralianIndustryIndexAdapter(client=http).collect([construction])
+
+    def test_ai_group_accepts_alternate_release_sentence_forms(self) -> None:
+        http = private_pages()
+        body = (
+            fixture("ai_group/november.html")
+            .replace(
+                b"The Australian Industry Index\xc2\xae fell 4.6 points in November to end "
+                b"the year at -25.5 on a seasonally adjusted basis.",
+                b"The Australian Industry Index\xc2\xae rose modestly by 2.1 points in November "
+                b"to -23.4 on a seasonally adjusted basis.",
+            )
+            .replace(
+                b"The Australian PCI\xc2\xae (Construction) lifted by 6.9 points to -18.8 in "
+                b"November but was still in contraction.",
+                b"The Australian PCI\xc2\xae (Construction) recovered modestly by 2.2 points "
+                b"in November to -16.6.",
+            )
+        )
+        http.set(AI_GROUP_INDEX, body)
+        source = AustralianIndustryIndexAdapter(client=http).collect(self.ai_group_events())
+        by_name = {result.indicator.name: result for result in source.results}
+        self.assertEqual(by_name[INDUSTRY_INDEX].actual, Decimal("-23.4"))
+        self.assertEqual(by_name[CONSTRUCTION_INDEX].actual, Decimal("-16.6"))
 
     def test_exact_registration_and_leading_index_exclusion(self) -> None:
         registry = self.registry(private_pages())

@@ -17,7 +17,7 @@ from ..http import HttpClient
 from ..models import Event
 from ..services import PublisherResult
 from .base import PublisherClient, number, retrieved_at, shift_month, text
-from .html_common import month_name, single_period
+from .html_common import MONTH_PATTERN, month_name, single_period
 
 ANZ_HOST = "www.anz.com.au"
 ANZ_ROOT = f"https://{ANZ_HOST}"
@@ -28,10 +28,33 @@ SUPPORTED_INDICATORS = {JOB_ADS_RELEASE: frozenset({JOB_ADS_MOM})}
 EXCLUDED_INDICATORS: dict[str, dict[str, str]] = {}
 
 _NUMERIC = r"[+-]?\d+(?:\.\d+)?"
+_UNIT = r"(?:\s*%|\s*per\s*cent|\s*percent)"
+_PERIOD = r"(?:m/m|month\s+on\s+month|month-on-month)"
+_ACTUAL_VERB = (
+    r"(?P<direction>edged up|edged down|rose|fell|increased|decreased|"
+    r"declined|dropped|slipped|climbed|lifted)"
+)
 _YEAR_PATH = re.compile(r"^/newsroom/media/archive/(?P<year>\d{4})/$")
 _ARTICLE_PATH = re.compile(r"^/newsroom/media/\d{4}/[^/]+/[^/]+/$")
-_POSITIVE_DIRECTIONS = frozenset({"rise", "rose", "increase", "increased"})
-_NEGATIVE_DIRECTIONS = frozenset({"fall", "fell", "decrease", "decreased"})
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
+_POSITIVE_DIRECTIONS = frozenset(
+    {"rise", "rose", "increase", "increased", "edged up", "climbed", "lifted"}
+)
+_NEGATIVE_DIRECTIONS = frozenset(
+    {
+        "fall",
+        "fell",
+        "decrease",
+        "decreased",
+        "decline",
+        "declined",
+        "edged down",
+        "dropped",
+        "drop",
+        "slipped",
+        "slip",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -172,54 +195,95 @@ def _read_article(page: BeautifulSoup, period: date, published: date) -> _Observ
     current = month_name(period)
     previous_month = month_name(shift_month(period, -1))
     actual_pattern = re.compile(
-        r"^ANZ-Indeed Australian Job Ads (?P<direction>rose|fell) "
-        rf"(?:a seasonally adjusted )?(?P<value>{_NUMERIC})(?:%| per cent) "
-        rf"(?:m/m|month on month) in {current}\b"
+        r"ANZ-Indeed Australian Job Ads\s+"
+        rf"{_ACTUAL_VERB}\s+"
+        r"(?:(?:by|a seasonally adjusted)\s+)*"
+        rf"(?P<value>{_NUMERIC}){_UNIT}\s+{_PERIOD}\s+in (?P<month>{MONTH_PATTERN})\b"
     )
-    previous_patterns = (
-        re.compile(
-            rf"after an? (?:upwardly|downwardly) revised (?P<value>{_NUMERIC})"
-            rf"(?:%| per cent) (?:m/m|month on month) "
-            rf"(?P<direction>rise|increase|fall|decrease) in {previous_month}\b"
-        ),
-        re.compile(
-            rf"after {previous_month}[’']s (?P<direction>rise|increase|fall|decrease) was "
-            rf"(?:upwardly |downwardly )?revised(?: up| down)?(?: marginally)? to "
-            rf"(?P<value>{_NUMERIC})(?:%| per cent) (?:m/m|month on month)\b"
-        ),
-    )
+    previous_patterns = _previous_patterns(previous_month)
     actuals = set()
     previous_values = set()
-    previous_clause_seen = False
+    revised_previous = False
     for paragraph in page.find_all("p"):
         paragraph_text = text(paragraph.get_text(" "))
-        match = actual_pattern.search(paragraph_text)
-        if match is None:
-            continue
-        actuals.add(_movement(match.group("value"), match.group("direction"), "ANZ Job Ads actual"))
-        for pattern in previous_patterns:
-            previous_match = pattern.search(paragraph_text, match.end())
-            if previous_match is not None:
-                previous_values.add(
-                    _movement(
-                        previous_match.group("value"),
-                        previous_match.group("direction"),
-                        "ANZ Job Ads previous",
-                    )
+        for sentence in _SENTENCE_SPLIT.split(paragraph_text):
+            match = actual_pattern.search(sentence)
+            if match is None or match.group("month") != current:
+                continue
+            actuals.add(
+                _movement(match.group("value"), match.group("direction"), "ANZ Job Ads actual")
+            )
+            rest = sentence[match.end() :].strip()
+            if not re.match(r"^,?\s*(?:after|following)\b", rest, re.IGNORECASE):
+                continue
+            if not re.search(rf"\b{re.escape(previous_month)}\b", rest, re.IGNORECASE):
+                continue
+            parsed = _parse_previous(rest, previous_patterns)
+            if parsed is None:
+                raise CollectionFetchError(
+                    "ANZ Job Ads revised previous-month wording is not unambiguous"
                 )
-        if " after " in paragraph_text and previous_month in paragraph_text:
-            previous_clause_seen = True
+            value, was_revised = parsed
+            previous_values.add(value)
+            revised_previous = revised_previous or was_revised
     if len(actuals) != 1:
         raise CollectionFetchError(f"expected one unambiguous ANZ Job Ads MoM value for {current}")
-    if len(previous_values) > 1 or (previous_clause_seen and not previous_values):
+    if len(previous_values) > 1:
         raise CollectionFetchError("ANZ Job Ads revised previous-month wording is not unambiguous")
     previous = previous_values.pop() if previous_values else None
-    previous_evidence = (
-        f"the same headline explicitly prints the revised {previous_month} movement"
-        if previous is not None
-        else "no numeric prior-month headline movement is printed; previous left blank"
-    )
+    if previous is None:
+        previous_evidence = (
+            "no numeric prior-month headline movement is printed; previous left blank"
+        )
+    elif revised_previous:
+        previous_evidence = (
+            f"the same headline explicitly prints the revised {previous_month} movement"
+        )
+    else:
+        previous_evidence = (
+            f"the same headline explicitly prints the {previous_month} prior-month movement"
+        )
     return _Observation(actuals.pop(), previous, previous_evidence)
+
+
+def _previous_patterns(previous_month: str) -> tuple[tuple[re.Pattern[str], bool], ...]:
+    month = re.escape(previous_month)
+    prefix = r"^\s*,?\s*(?:after|following)\s+"
+    return (
+        (
+            re.compile(
+                rf"{prefix}(?:an? |the )?"
+                rf"(?P<revision>(?:(?:upwardly|downwardly|upwards|downwards) )?(?:revised )?)?"
+                rf"(?:(?:strong|weak|small|large|sharp|marginal|slight|modest|further) ){{0,2}}"
+                rf"(?P<value>{_NUMERIC}){_UNIT}\s+{_PERIOD}\s+"
+                rf"(?P<direction>rise|increase|fall|decrease|decline)\s+in\s+{month}\b"
+            ),
+            False,
+        ),
+        (
+            re.compile(
+                rf"{prefix}(?P<month>{month})[’']s\s+"
+                r"(?P<direction>rise|increase|fall|decrease|decline)\s+was\s+"
+                r"(?:(?:upwardly|downwardly|upwards|downwards) )?"
+                r"revised(?:\s+(?:up|down))?(?:\s+marginally)?\s+to\s+"
+                rf"(?P<value>{_NUMERIC}){_UNIT}\s+{_PERIOD}\b"
+            ),
+            True,
+        ),
+    )
+
+
+def _parse_previous(
+    rest: str, patterns: tuple[tuple[re.Pattern[str], bool], ...]
+) -> tuple[Decimal, bool] | None:
+    for pattern, forced_revision in patterns:
+        match = pattern.match(rest)
+        if match is None:
+            continue
+        value = _movement(match.group("value"), match.group("direction"), "ANZ Job Ads previous")
+        revised = forced_revision or bool(match.groupdict().get("revision"))
+        return value, revised
+    return None
 
 
 def _movement(raw: str, direction: str, context: str) -> Decimal:

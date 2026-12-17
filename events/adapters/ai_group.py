@@ -26,9 +26,6 @@ CONSTRUCTION_INDEX = "Australian Performance of Construction Index"
 SUPPORTED_INDICATORS = {AII_RELEASE: frozenset({INDUSTRY_INDEX, CONSTRUCTION_INDEX})}
 EXCLUDED_INDICATORS: dict[str, dict[str, str]] = {}
 
-_NUMERIC = r"[+-]?\d+(?:\.\d+)?"
-_DIRECTION = r"(?:fell|rose|lifted|recovered|increased|decreased|declined)"
-
 
 class AustralianIndustryIndexAdapter:
     """Return both current levels from one release; point changes are not previous levels."""
@@ -89,6 +86,11 @@ class AustralianIndustryIndexAdapter:
         canonical_url = self.publisher.url(response_url, canonical[0]["href"])
         if urlsplit(canonical_url).path != urlsplit(self.source_url).path:
             raise CollectionFetchError("Ai Group canonical URL is not the Industry Index page")
+        release_text = text(page.get_text(" "))
+        if not re.search(r"\bon an? seasonally[ -]adjusted basis\b", release_text, re.IGNORECASE):
+            raise CollectionFetchError(
+                "Ai Group release does not state a seasonally adjusted basis"
+            )
 
 
 def _series_label(name: str) -> str:
@@ -100,31 +102,49 @@ def _series_label(name: str) -> str:
 
 
 def _read_level(page: BeautifulSoup, period: date, name: str) -> Decimal:
-    current = month_name(period)
+    current = re.escape(month_name(period))
+    numeric = r"[+-]?\d+(?:\.\d+)?"
+    change_phrase = r"(?P<change_phrase>[A-Za-z]+(?:\s+[A-Za-z]+){0,3}?)"
     if name == INDUSTRY_INDEX:
-        pattern = re.compile(
-            rf"^The Australian Industry Index(?:®)? {_DIRECTION}(?: by)? {_NUMERIC} points "
-            rf"in {current} to(?: end the year at)? (?P<level>{_NUMERIC}) "
-            r"on a seasonally adjusted basis\.$"
+        patterns = (
+            re.compile(
+                rf"^The Australian Industry Index(?:®)?\s+{change_phrase}\s+"
+                rf"(?P<change>{numeric})\s+points?\s+in {current}\s+to\s+"
+                r"(?:(?:end|finish)\s+the\s+(?:year|month|quarter)\s+at\s+)?"
+                rf"(?P<level>{numeric})\s+on an? seasonally[ -]adjusted basis\.$"
+            ),
         )
     elif name == CONSTRUCTION_INDEX:
-        pattern = re.compile(
-            rf"^The Australian PCI(?:®)? \(Construction\) {_DIRECTION}(?: by)? {_NUMERIC} "
-            rf"points to (?P<level>{_NUMERIC}) in {current}"
-            r"(?: but was still in (?:contraction|expansion))?\.$"
+        suffix = (
+            r"(?:\s+(?:but|and)\s+(?:was\s+)?still\s+in\s+(?:contraction|expansion))?"
+            r"(?:\s*,?\s*on an? seasonally[ -]adjusted basis)?\.$"
+        )
+        patterns = (
+            re.compile(
+                rf"^The Australian PCI(?:®)?\s+\(Construction\)\s+{change_phrase}\s+"
+                rf"(?P<change>{numeric})\s+points?\s+to\s+(?P<level>{numeric})\s+"
+                rf"in {current}{suffix}"
+            ),
+            re.compile(
+                rf"^The Australian PCI(?:®)?\s+\(Construction\)\s+{change_phrase}\s+"
+                rf"(?P<change>{numeric})\s+points?\s+in {current}\s+to\s+"
+                rf"(?P<level>{numeric}){suffix}"
+            ),
         )
     else:
         raise CollectionFetchError("Ai Group adapter received an unsupported series")
-    matches = []
-    for item in page.find_all("li"):
-        match = pattern.fullmatch(text(item.get_text(" ")))
-        if match is not None:
-            matches.append(match)
-    if len(matches) != 1:
+    levels = set()
+    for item in page.find_all(["li", "p"]):
+        item_text = text(item.get_text(" "))
+        for pattern in patterns:
+            match = pattern.fullmatch(item_text)
+            if match is not None:
+                levels.add(number(match.group("level"), context=f"{_series_label(name)} level"))
+    if len(levels) != 1:
         raise CollectionFetchError(
-            f"expected one {_series_label(name)} level for {current} {period.year}"
+            f"expected one {_series_label(name)} level for {month_name(period)} {period.year}"
         )
-    return number(matches[0].group("level"), context=f"{_series_label(name)} level")
+    return levels.pop()
 
 
 def register_adapters(

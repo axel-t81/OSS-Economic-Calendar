@@ -38,8 +38,10 @@ EXCLUDED_INDICATORS = {
 }
 
 _NUMERIC = r"[+-]?\d+(?:\.\d+)?"
+_PERCENT = r"(?:\s*%|\s*per\s*cent|\s*percent)"
 _JSON_LITERAL = re.compile(r"\bvar\s+JSONobject\s*=\s*('(?:\\.|[^'\\])*')\s*;", re.DOTALL)
-_ARTICLE_PATH = re.compile(r"^/economics/\d{4}/\d{2}/consumer-sentiment-(?!video-)[a-z0-9-]+/?$")
+_ARTICLE_PATH = re.compile(r"^/economics/[a-z0-9/_-]+/?$")
+_CONSUMER_SENTIMENT_TAG = "Australian Consumer Sentiment"
 
 
 class ConsumerSentimentAdapter:
@@ -93,13 +95,15 @@ class ConsumerSentimentAdapter:
     def _article_url(self, topic: BeautifulSoup, release_date: date) -> str:
         urls = set()
         found_index = False
+        saw_index_marker = False
         for script in topic.find_all("script"):
             content = script.string or script.get_text()
             if "articleAggregator" not in content:
                 continue
+            saw_index_marker = True
             match = _JSON_LITERAL.search(content)
             if match is None:
-                raise CollectionFetchError("Westpac topic article index is not readable")
+                continue
             try:
                 literal = ast.literal_eval(match.group(1))
                 payload = json.loads(literal)
@@ -112,7 +116,8 @@ class ConsumerSentimentAdapter:
             for row in rows:
                 path = row.get("articlePath")
                 if (
-                    row.get("primarytag") != "consumersentiment"
+                    row.get("publicationTag") != _CONSUMER_SENTIMENT_TAG
+                    or row.get("primarytag") != "consumersentiment"
                     or row.get("tagUrl") != "/topic.consumersentiment"
                     or not isinstance(path, str)
                     or not _ARTICLE_PATH.fullmatch(path)
@@ -130,6 +135,8 @@ class ConsumerSentimentAdapter:
                 if release_date <= published <= release_date + timedelta(days=7):
                     urls.add(self.publisher.url(self.source_url, path))
         if not found_index:
+            if saw_index_marker:
+                raise CollectionFetchError("Westpac topic article index is not readable")
             raise CollectionFetchError("Westpac topic has no embedded article index")
         if len(urls) == 1:
             return urls.pop()
@@ -145,27 +152,50 @@ class ConsumerSentimentAdapter:
 def _read_lead(page: BeautifulSoup, period: date) -> tuple[Decimal, Decimal | None]:
     current = month_name(period)
     previous_month = month_name(shift_month(period, -1))
-    pattern = re.compile(
-        r"^The Westpac-Melbourne Institute Consumer Sentiment Index "
-        rf"(?:rose|fell|declined) {_NUMERIC}% to (?P<actual>{_NUMERIC}) in {current}"
-        rf"(?: from (?:[A-Za-z][A-Za-z -]* )?(?P<previous>{_NUMERIC}) in {previous_month})?\.$"
+    index = r"The Westpac(?:-Melbourne| Melbourne) Institute Consumer Sentiment Index"
+    action = r"(?P<action>[A-Za-z]+(?: [A-Za-z]+){0,3}?)"
+    from_previous = (
+        rf"(?: from (?:[A-Za-z][A-Za-z -]* )?(?P<previous>{_NUMERIC}) "
+        rf"in {re.escape(previous_month)})"
     )
-    matches = []
+    patterns = (
+        re.compile(
+            rf"^{index} {action} (?P<move>{_NUMERIC}){_PERCENT}"
+            rf"(?:\s+(?:higher|lower))? to (?P<actual>{_NUMERIC}) "
+            rf"in {re.escape(current)}{from_previous}?\.$"
+        ),
+        re.compile(
+            rf"^{index} {action} in {re.escape(current)},?\s+"
+            rf"(?P<participle>[A-Za-z]+(?: [A-Za-z]+)?) (?P<move>{_NUMERIC}){_PERCENT} "
+            rf"to (?P<actual>{_NUMERIC})(?: in {re.escape(current)})?"
+            rf"{from_previous}?\.$"
+        ),
+        re.compile(
+            rf"^{index} {action} (?P<move>{_NUMERIC}){_PERCENT},? from "
+            rf"(?:[A-Za-z][A-Za-z -]* )?(?P<previous>{_NUMERIC}) "
+            rf"in {re.escape(previous_month)} to (?P<actual>{_NUMERIC}) "
+            rf"in {re.escape(current)}\.$"
+        ),
+    )
+    observations = set()
     for paragraph in page.find_all("p", class_="lead"):
-        match = pattern.fullmatch(text(paragraph.get_text(" ")))
-        if match is not None:
-            matches.append(match)
-    if len(matches) != 1:
+        paragraph_text = text(paragraph.get_text(" "))
+        for pattern in patterns:
+            match = pattern.fullmatch(paragraph_text)
+            if match is not None:
+                match_previous = match.groupdict().get("previous")
+                actual = number(match.group("actual"), context="Westpac Consumer Sentiment actual")
+                previous = (
+                    number(match_previous, context="Westpac Consumer Sentiment previous")
+                    if match_previous is not None
+                    else None
+                )
+                observations.add((actual, previous))
+    if len(observations) != 1:
         raise CollectionFetchError(
             f"expected one Westpac Consumer Sentiment lead for {current} {period.year}"
         )
-    match = matches[0]
-    actual = number(match.group("actual"), context="Westpac Consumer Sentiment actual")
-    previous = (
-        number(match.group("previous"), context="Westpac Consumer Sentiment previous")
-        if match.group("previous") is not None
-        else None
-    )
+    actual, previous = observations.pop()
     if actual <= 0 or (previous is not None and previous <= 0):
         raise CollectionFetchError("Westpac Consumer Sentiment index levels must be positive")
     return actual, previous

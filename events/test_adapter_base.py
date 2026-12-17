@@ -23,6 +23,10 @@ class AdapterScalarTests(SimpleTestCase):
 
     def test_text_decodes_normalized_labels_and_minus_signs(self) -> None:
         self.assertEqual(text("Total\u00a0credit  −0.6%"), "Total credit -0.6%")
+        self.assertEqual(
+            text("ANZ\u2011Indeed — Westpac\u2013Melbourne \u201010.0%"),
+            "ANZ-Indeed - Westpac-Melbourne -10.0%",
+        )
         self.assertEqual(text(0), "0")
 
     def test_month_and_quarter_periods_cross_year_boundaries(self) -> None:

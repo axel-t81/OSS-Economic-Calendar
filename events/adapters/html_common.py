@@ -21,6 +21,7 @@ _MONTHS = (
     "November",
     "December",
 )
+MONTH_PATTERN = "|".join(_MONTHS)
 
 
 def month_label(period: date) -> str:
