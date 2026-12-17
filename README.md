@@ -94,7 +94,9 @@ registered ABS, RBA, Westpac, ANZ, Ai Group, NAB, and Cotality adapters. The
 [publisher support matrix](docs/publisher-support.md) lists every supported indicator and every
 catalogue exclusion, including the Westpac Leading Index basis mismatch. Unlisted or excluded
 series remain on the manual CSV path above; the collector never guesses a value, derives a
-different basis, or uses a third-party actual.
+different basis, or uses a third-party actual. S&P Global PMI is deliberately manual-only after
+the permitted-access investigation; the [S&P decision and recovery runbook](docs/publisher-support.md#sp-global)
+lists the affected indicators and official-route evidence.
 
 Preview or process work due now:
 
