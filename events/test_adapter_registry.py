@@ -17,10 +17,12 @@ from .adapters.cotality import SUPPORTED_INDICATORS as COTALITY_SUPPORTED
 from .adapters.nab import EXCLUDED_INDICATORS as NAB_EXCLUDED
 from .adapters.nab import SUPPORTED_INDICATORS as NAB_SUPPORTED
 from .adapters.rba import SUPPORTED_INDICATORS as RBA_SUPPORTED
+from .adapters.sp_global import EXCLUDED_INDICATORS as SP_GLOBAL_EXCLUDED
+from .adapters.sp_global import SUPPORTED_INDICATORS as SP_GLOBAL_SUPPORTED
 from .adapters.westpac import EXCLUDED_INDICATORS as WESTPAC_EXCLUDED
 from .adapters.westpac import SUPPORTED_INDICATORS as WESTPAC_SUPPORTED
 from .collector import Collector, adapter_registry
-from .models import Event, Indicator
+from .models import Event, FetchAttempt, Indicator
 
 
 class ProductionAdapterRegistryTests(TestCase):
@@ -124,6 +126,49 @@ class ProductionAdapterRegistryTests(TestCase):
                 self.assertTrue(
                     all(reason for names in exclusions.values() for reason in names.values())
                 )
+
+    def test_every_cal24_sp_global_indicator_is_explicitly_manual_only(self) -> None:
+        supported = {name for names in SP_GLOBAL_SUPPORTED.values() for name in names}
+        excluded = {name for names in SP_GLOBAL_EXCLUDED.values() for name in names}
+        catalogue = list(Indicator.objects.filter(source=Indicator.Source.SP_GLOBAL))
+        self.assertFalse(supported)
+        self.assertFalse(supported & excluded)
+        self.assertEqual(excluded, {indicator.name for indicator in catalogue})
+        self.assertEqual(len(catalogue), 6)
+        self.assertTrue(
+            all(reason for names in SP_GLOBAL_EXCLUDED.values() for reason in names.values())
+        )
+        for indicator in catalogue:
+            with self.subTest(indicator=indicator.name):
+                candidate = Event(
+                    indicator=indicator,
+                    reference_period=self._period(indicator),
+                    release_at=timezone.now(),
+                )
+                self.assertIsNone(adapter_registry.for_event(candidate))
+
+    def test_cal24_released_events_never_enter_collection_or_receive_writes(self) -> None:
+        now = timezone.now()
+        events = [
+            Event.objects.create(
+                indicator=indicator,
+                reference_period=self._period(indicator),
+                release_at=now - timedelta(days=1),
+            )
+            for indicator in Indicator.objects.filter(source=Indicator.Source.SP_GLOBAL)
+        ]
+        collector = Collector()
+        self.assertFalse(collector.eligible_events(now=now))
+        self.assertFalse(collector.eligible_events(now=now, reconcile=True))
+
+        report = collector.run(now=now, reconcile=True)
+
+        self.assertEqual(report.event_count, 0)
+        self.assertEqual(FetchAttempt.objects.count(), 0)
+        for event in events:
+            event.refresh_from_db()
+            self.assertIsNone(event.actual)
+            self.assertIsNone(event.previous)
 
     def test_every_supported_event_enters_the_queue_at_plus_two_minutes(self) -> None:
         now = timezone.now()

@@ -147,6 +147,63 @@ inconsistency, article/PDF mismatch, or ambiguous national table fails closed to
 maintenance. The stored source is the discovered PDF, with concise article, national-table, and
 vintage evidence rather than retained document content.
 
+## S&P Global
+
+All six S&P Global Australian PMI indicators are **manual-only**. No adapter is registered, so their
+scheduled events do not enter the +2-minute queue, retries, or reconciliation and receive no automated
+actual/previous writes.
+
+| Source release | Exact excluded indicators | Required publisher mapping for reviewed manual maintenance |
+| --- | --- | --- |
+| S&P Global Flash Australia PMIs | `S&P Global Manufacturing PMI (Flash)`; `S&P Global Services PMI (Flash)`; `S&P Global Composite PMI (Flash)` | One flash document carries all three headline series. Previous is the prior month's **final** value printed by S&P in the flash comparison, never the prior flash. The separate Manufacturing PMI Output Index is not the headline Manufacturing PMI. |
+| S&P Global Australia Manufacturing PMI | `S&P Global Manufacturing PMI (Final)` | Manufacturing final only. Current final titles omit the word `Final`; release-calendar context and exact body labels are required to distinguish them from flash. |
+| S&P Global Australia Services PMI | `S&P Global Services PMI (Final)` | Services Business Activity Index from the services-titled final release. |
+| S&P Global Australia Composite PMI | `S&P Global Composite PMI (Final)` | Composite Output Index from the same services-titled final release; do not search for an assumed separate composite document. |
+
+PMI observations are seasonally adjusted diffusion-index points, not percentages or MoM percentage
+changes. Fifty is the no-change threshold. Flash and final values are separate vintages and must never
+be substituted for one another.
+
+### Permitted-access decision — 2026-12-18
+
+Normal automated requests received **HTTP 403**, with no usable response body, for the official
+[release calendar](https://www.pmi.spglobal.com/Public/Release/ReleaseDates), its non-www and
+`?language=en` variants, the PMI site root, `robots.txt`, and `sitemap.xml`. The three existing
+publisher press-release URLs recorded in [`events/batches/2026-12-08.csv`](../events/batches/2026-12-08.csv)
+also returned HTTP 403; their opaque GUIDs were not constructed or inferred. Checked S&P product,
+news, economic-indicator, and terms pages were likewise inaccessible, and the developer portal exposed
+no verified Australian PMI API documentation. No official public RSS feed or alternative release index
+could be verified.
+
+These results establish that the tested unattended discovery route is not dependable; they do not claim
+that every interactive browser receives the same response. Current contractual terms could not be
+retrieved, so a successful HTTP response alone would not establish redistribution permission. No bot
+control, authentication, paywall, or other restriction was bypassed. Future automation requires a newly
+verified official discovery mechanism, or a documented licensed S&P feed/API with appropriate usage
+rights, followed by a fresh adapter review.
+
+### Manual recovery runbook
+
+1. In a normal interactive browser, open the official release calendar and follow the actual Australian
+   flash/final release links. Never construct a press-release GUID or substitute a third-party actual.
+2. Validate the release title and calendar type, reference month, exact series label, and explicit
+   embargo in Sydney time and UTC. Finals omit `Final` from their titles; do not classify a document
+   solely by the absence of `Flash`. Keep publication month, data-collection dates, and reference month
+   distinct.
+3. Record actual and previous only when explicitly printed by S&P. For flash, use the printed prior
+   **final** comparison. Leave a value blank when the correct release, label, or vintage cannot be read;
+   blank cells never clear stored data. Keep the discovered publisher URL in `source_url` and concise
+   table/label/embargo evidence in `notes`.
+4. Follow [README → Adding events](../README.md#adding-events), then preview and apply a reviewed batch:
+
+   ```bash
+   uv run python manage.py import_events events/batches/<batch>.csv --dry-run
+   uv run python manage.py import_events events/batches/<batch>.csv
+   ```
+
+This CSV path preserves `(indicator, reference_period)` identity, atomic validation, revision-safe
+updates, and blank-never-clears semantics without generating collector fetch attempts.
+
 ## Deterministic fixtures and verification
 
 The small fixtures in `events/fixtures/abs/`, `events/fixtures/rba/`,
@@ -164,4 +221,5 @@ headline versus trend/annual wording and duplicate archive articles, Westpac
 current/previous lead text and observed wording variants, Ai Group negative levels
 and release-basis enforcement, NAB revised Table 1 previous values and atomic rollback,
 Cotality publication/reference-month differences and original-versus-revised vintages,
-document discovery/access failures, malformed PDFs, and exact registry timing.
+document discovery/access failures, malformed PDFs, S&P manual-only exclusions and
+no-collection behavior, and exact registry timing.
