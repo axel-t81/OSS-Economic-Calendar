@@ -8,7 +8,7 @@ from datetime import date
 from decimal import Decimal
 from urllib.parse import urlsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment, Tag
 
 from ..collector import AdapterRegistry, CollectionFetchError, SourceResult, adapter_registry
 from ..http import HttpClient
@@ -25,6 +25,7 @@ INDUSTRY_INDEX = "Australian Industry Index"
 CONSTRUCTION_INDEX = "Australian Performance of Construction Index"
 SUPPORTED_INDICATORS = {AII_RELEASE: frozenset({INDUSTRY_INDEX, CONSTRUCTION_INDEX})}
 EXCLUDED_INDICATORS: dict[str, dict[str, str]] = {}
+_HIDDEN_TAGS = frozenset({"head", "script", "style", "noscript", "template"})
 
 
 class AustralianIndustryIndexAdapter:
@@ -86,11 +87,40 @@ class AustralianIndustryIndexAdapter:
         canonical_url = self.publisher.url(response_url, canonical[0]["href"])
         if urlsplit(canonical_url).path != urlsplit(self.source_url).path:
             raise CollectionFetchError("Ai Group canonical URL is not the Industry Index page")
-        release_text = text(page.get_text(" "))
+        release_text = _visible_text(page)
         if not re.search(r"\bon an? seasonally[ -]adjusted basis\b", release_text, re.IGNORECASE):
             raise CollectionFetchError(
                 "Ai Group release does not state a seasonally adjusted basis"
             )
+
+
+def _visible_text(page: BeautifulSoup) -> str:
+    """Extract visible body text, excluding scripts and hidden elements."""
+    pieces = []
+    for node in page.find_all(string=True):
+        if isinstance(node, Comment):
+            continue
+        parent = node.parent
+        hidden = False
+        for element in (parent, *parent.parents):
+            if not isinstance(element, Tag):
+                continue
+            if element.name in _HIDDEN_TAGS:
+                hidden = True
+                break
+            if (
+                element.has_attr("hidden")
+                or str(element.get("aria-hidden", "")).strip().lower() == "true"
+            ):
+                hidden = True
+                break
+            style = str(element.get("style", "")).replace(" ", "").lower()
+            if "display:none" in style or "visibility:hidden" in style:
+                hidden = True
+                break
+        if not hidden:
+            pieces.append(str(node))
+    return text(" ".join(pieces))
 
 
 def _series_label(name: str) -> str:

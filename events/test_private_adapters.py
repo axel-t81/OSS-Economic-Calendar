@@ -504,6 +504,23 @@ class PrivatePublisherAdapterTests(TestCase):
         with self.assertRaisesRegex(CollectionFetchError, "does not state a seasonally adjusted"):
             AustralianIndustryIndexAdapter(client=http).collect([construction])
 
+    def test_ai_group_basis_check_ignores_hidden_and_script_text(self) -> None:
+        http = private_pages()
+        hidden = (
+            b'<div style="display:none">Release data is on a seasonally adjusted basis.</div>'
+            b'<script>var x = "on a seasonally adjusted basis";</script>'
+            b"</body>"
+        )
+        body = (
+            fixture("ai_group/november.html")
+            .replace(b"seasonally adjusted", b"original")
+            .replace(b"</body>", hidden)
+        )
+        http.set(AI_GROUP_INDEX, body)
+        construction = self.ai_group_events()[1]
+        with self.assertRaisesRegex(CollectionFetchError, "does not state a seasonally adjusted"):
+            AustralianIndustryIndexAdapter(client=http).collect([construction])
+
     def test_ai_group_accepts_alternate_release_sentence_forms(self) -> None:
         http = private_pages()
         body = (

@@ -102,7 +102,7 @@ Manual CSV import remains the fallback for inaccessible or unsupported material.
 
 | Source release | Exact supported indicators | Publisher mapping and evidence |
 | --- | --- | --- |
-| Australian Industry Index | `Australian Industry Index`; `Australian Performance of Construction Index` | One current-month HTML page supplies both levels: the Australian Industry Index® and Australian PCI® (Construction), in points on the release's seasonally adjusted basis. The release must explicitly state a seasonally adjusted basis for the page to be accepted, including narrow construction-only collections. Negative levels remain negative and monthly point movements are not mistaken for levels. The two scheduled rows are returned together and written atomically; a narrow single-indicator collection is also supported. |
+| Australian Industry Index | `Australian Industry Index`; `Australian Performance of Construction Index` | One current-month HTML page supplies both levels: the Australian Industry Index® and Australian PCI® (Construction), in points on the release's seasonally adjusted basis. The visible release text must explicitly state a seasonally adjusted basis for the page to be accepted, including narrow construction-only collections; hidden or script text is ignored. Negative levels remain negative and monthly point movements are not mistaken for levels. The two scheduled rows are returned together and written atomically; a narrow single-indicator collection is also supported. |
 
 The page does not print prior-month levels, so automated `previous` values remain blank and existing
 stored values are not cleared. In particular, subtracting a point movement can disagree with the
