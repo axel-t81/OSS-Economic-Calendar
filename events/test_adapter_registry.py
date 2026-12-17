@@ -12,6 +12,10 @@ from .adapters.ai_group import EXCLUDED_INDICATORS as AI_GROUP_EXCLUDED
 from .adapters.ai_group import SUPPORTED_INDICATORS as AI_GROUP_SUPPORTED
 from .adapters.anz import EXCLUDED_INDICATORS as ANZ_EXCLUDED
 from .adapters.anz import SUPPORTED_INDICATORS as ANZ_SUPPORTED
+from .adapters.cotality import EXCLUDED_INDICATORS as COTALITY_EXCLUDED
+from .adapters.cotality import SUPPORTED_INDICATORS as COTALITY_SUPPORTED
+from .adapters.nab import EXCLUDED_INDICATORS as NAB_EXCLUDED
+from .adapters.nab import SUPPORTED_INDICATORS as NAB_SUPPORTED
 from .adapters.rba import SUPPORTED_INDICATORS as RBA_SUPPORTED
 from .adapters.westpac import EXCLUDED_INDICATORS as WESTPAC_EXCLUDED
 from .adapters.westpac import SUPPORTED_INDICATORS as WESTPAC_SUPPORTED
@@ -51,6 +55,16 @@ class ProductionAdapterRegistryTests(TestCase):
                 for release, names in AI_GROUP_SUPPORTED.items()
                 for name in names
             }
+            | {
+                (Indicator.Source.NAB, release, name)
+                for release, names in NAB_SUPPORTED.items()
+                for name in names
+            }
+            | {
+                (Indicator.Source.COTALITY, release, name)
+                for release, names in COTALITY_SUPPORTED.items()
+                for name in names
+            }
         )
         registered = set()
         for indicator in Indicator.objects.all():
@@ -79,6 +93,24 @@ class ProductionAdapterRegistryTests(TestCase):
             (Indicator.Source.WESTPAC_MI, WESTPAC_SUPPORTED, WESTPAC_EXCLUDED),
             (Indicator.Source.ANZ, ANZ_SUPPORTED, ANZ_EXCLUDED),
             (Indicator.Source.AI_GROUP, AI_GROUP_SUPPORTED, AI_GROUP_EXCLUDED),
+        )
+        for source, support, exclusions in cases:
+            with self.subTest(source=source):
+                supported = {name for names in support.values() for name in names}
+                excluded = {name for names in exclusions.values() for name in names}
+                catalogue = set(
+                    Indicator.objects.filter(source=source).values_list("name", flat=True)
+                )
+                self.assertFalse(supported & excluded)
+                self.assertEqual(supported | excluded, catalogue)
+                self.assertTrue(
+                    all(reason for names in exclusions.values() for reason in names.values())
+                )
+
+    def test_every_cal23_catalogue_indicator_is_explicitly_supported_or_excluded(self) -> None:
+        cases = (
+            (Indicator.Source.NAB, NAB_SUPPORTED, NAB_EXCLUDED),
+            (Indicator.Source.COTALITY, COTALITY_SUPPORTED, COTALITY_EXCLUDED),
         )
         for source, support, exclusions in cases:
             with self.subTest(source=source):

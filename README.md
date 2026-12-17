@@ -90,7 +90,7 @@ validates; `--dry-run` shows what would change.
 ## Automated result collection
 
 `refresh_results` collects publisher actual/previous values through explicitly
-registered ABS, RBA, Westpac, ANZ, and Ai Group adapters. The
+registered ABS, RBA, Westpac, ANZ, Ai Group, NAB, and Cotality adapters. The
 [publisher support matrix](docs/publisher-support.md) lists every supported indicator and every
 catalogue exclusion, including the Westpac Leading Index basis mismatch. Unlisted or excluded
 series remain on the manual CSV path above; the collector never guesses a value, derives a
