@@ -8,12 +8,13 @@ Each release records the three data points that matter:
 | Actual result | Previous value | Consensus forecast |
 | --- | --- | --- |
 
-Plus a **daily email digest** summarising yesterday's results, so nothing slips past you.
+A planned **daily email digest** will summarise yesterday's results, so nothing slips past you.
 
 ## Status
 
-🚧 **Early development.** Foundations are in place (Django project, security-hardened
-settings, CI-ready tooling). The calendar itself is next — see the [roadmap](#roadmap).
+🚧 **Active development.** The calendar UI, CSV import workflow, publisher result
+collectors, and Fly.io production deployment are implemented. The daily email
+digest is not built yet — it is the next milestone in the [roadmap](#roadmap).
 
 ## Tech stack
 
@@ -375,11 +376,11 @@ appropriate for the audience.
 
 ## Roadmap
 
-1. **Models + admin** — `Indicator` and `Event` models with result / previous / forecast
-2. **Calendar UI** — past & upcoming releases, htmx-powered partial updates
-3. **Daily email digest** — management command + scheduled job
-4. **Fly.io deployment** — persistent volume at `/data` for SQLite, secrets via `fly secrets`
-5. **Broader coverage** — beyond Australian indicators once the core is solid
+1. ✅ **Models + admin — complete:** `Indicator` and `Event` models with result / previous / forecast
+2. ✅ **Calendar UI — complete:** past & upcoming releases, htmx-powered partial updates
+3. **Daily email digest — next:** management command + scheduled job
+4. ✅ **Fly.io deployment — complete:** persistent volume at `/data` for SQLite, secrets via `fly secrets`
+5. **Broader coverage — future:** beyond Australian indicators once the core is solid
 
 ## Why SQLite on Fly?
 
