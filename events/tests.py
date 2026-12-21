@@ -65,6 +65,17 @@ class HomeViewTests(TestCase):
         response = self.client.get("/")
         self.assertContains(response, "OSS Economic Calendar")
 
+    def test_ga4_tag_rendered_when_configured(self) -> None:
+        with self.settings(GA4_MEASUREMENT_ID="G-TEST123"):
+            response = self.client.get("/")
+        self.assertContains(response, "googletagmanager.com/gtag/js?id=G-TEST123")
+        self.assertContains(response, "gtag('config', 'G-TEST123')")
+
+    def test_ga4_tag_omitted_when_not_configured(self) -> None:
+        with self.settings(GA4_MEASUREMENT_ID=""):
+            response = self.client.get("/")
+        self.assertNotContains(response, "googletagmanager.com/gtag/js")
+
     def test_admin_login_reachable(self) -> None:
         response = self.client.get("/admin/login/")
         self.assertEqual(response.status_code, 200)
