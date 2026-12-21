@@ -68,8 +68,8 @@ batch is committed under `events/batches/`, so the calendar's data can be rebuil
 from the repo:
 
 ```bash
-uv run python manage.py import_events events/batches/2026-12-05.csv --dry-run
-uv run python manage.py import_events events/batches/2026-12-05.csv
+uv run python manage.py import_events events/batches/2026-12-08.csv --dry-run
+uv run python manage.py import_events events/batches/2026-12-08.csv
 ```
 
 Columns — the first three are required, the rest optional:
@@ -156,6 +156,222 @@ or prior decision behind each value; failed or ambiguous parsing leaves stored v
 Development works out of the box with sensible defaults (console email backend,
 insecure dev secret key). Production has a fail-fast contract — `DJANGO_SECRET_KEY`
 and `DJANGO_ALLOWED_HOSTS` must be set. See [.env.example](.env.example) for the full list.
+
+## Deploying to Fly.io
+
+The production calendar is [oss-market-calendar.fly.dev](https://oss-market-calendar.fly.dev).
+It runs as **one 512 MB `shared-cpu-1x` Machine in `sin` (Singapore)** with one
+Gunicorn worker and one 1 GB volume mounted at `/data`. Keep the single-Machine
+shape: Fly does not replicate SQLite between volumes, so adding another Machine
+would create an independent, diverging database.
+
+### Prerequisites and first-time setup
+
+Install Python 3.13+, uv, Docker, and
+[flyctl](https://docs.fly.io/flyctl/install/), then authenticate:
+
+```bash
+fly auth login
+```
+
+The committed `Dockerfile`, `docker-entrypoint.sh`, and `fly.toml` contain the
+runtime configuration. For a different deployment, choose another globally
+unique app name and update `app` in `fly.toml` and the commands below. Check
+available regions with `fly platform regions`; Sydney (`syd`) is deprecated for
+new resources in this app, so production uses `sin`.
+
+Create the app and its volume once (the existing production app and volume do
+not need to be recreated):
+
+```bash
+fly apps create oss-market-calendar
+fly volumes create calendar_data --app oss-market-calendar --region sin --size 1
+```
+
+Build and check the image locally before the first deployment:
+
+```bash
+docker build -t oss-economic-calendar:cal-6 .
+uv run python manage.py test
+uv run ruff check . && uv run ruff format --check .
+```
+
+Run the production-hardening check with a generated, local-only key:
+
+```bash
+DJANGO_SETTINGS_MODULE=config.settings.production \
+DJANGO_ALLOWED_HOSTS=testserver \
+DJANGO_SECRET_KEY="$(uv run python -c 'from django.core.management.utils import get_random_secret_key; print(get_random_secret_key())')" \
+uv run python manage.py check --deploy
+```
+
+### Environment variables and secrets
+
+Non-sensitive runtime settings live in `fly.toml`: production settings, the
+`/data/db.sqlite3` path, disabled debug mode, and the optional public GA4
+measurement ID. Credentials and host policy are set with `fly secrets`; never
+put their values in the image, git, tickets, or documentation.
+
+Required production secret names:
+
+- `DJANGO_SECRET_KEY`
+- `DJANGO_ALLOWED_HOSTS` (`oss-market-calendar.fly.dev`, plus any custom hostname)
+- `DJANGO_EMAIL_BACKEND`
+- `DJANGO_EMAIL_HOST`, `DJANGO_EMAIL_PORT`
+- `DJANGO_EMAIL_HOST_USER`, `DJANGO_EMAIL_HOST_PASSWORD`
+- `DJANGO_EMAIL_USE_TLS`
+- `DJANGO_DEFAULT_FROM_EMAIL`
+
+See [.env.example](.env.example) for the corresponding local variables. Generate
+and stage the Django key without printing it (the `=-` form reads standard
+input):
+
+```bash
+uv run python -c 'from django.core.management.utils import get_random_secret_key; print(get_random_secret_key())' | fly secrets set --app oss-market-calendar --stage DJANGO_SECRET_KEY=-
+fly secrets set --app oss-market-calendar --stage DJANGO_ALLOWED_HOSTS="oss-market-calendar.fly.dev"
+```
+
+Load the SMTP values into temporary shell variables, stage the remaining names
+with `fly secrets set --stage`, and pipe the password to Fly using
+`DJANGO_EMAIL_HOST_PASSWORD=-`. Unset the local variables afterwards. Staging
+avoids an extra single-Machine restart; the next `fly deploy` applies everything.
+Check names and deployment status—never values—with:
+
+```bash
+fly secrets list --app oss-market-calendar
+```
+
+### Deploy, migrate, and initialise data
+
+```bash
+fly deploy
+```
+
+`docker-entrypoint.sh` runs `migrate --noinput` before starting Gunicorn.
+Migrations deliberately do **not** use Fly's `release_command`: volumes are not
+available during release commands, so `/data/db.sqlite3` would be inaccessible.
+The image build runs `collectstatic`; WhiteNoise serves the collected assets.
+
+After the first successful deployment, seed the catalogue, import the committed
+batches, and create the production admin user:
+
+```bash
+fly ssh console --app oss-market-calendar
+cd /app
+/app/.venv/bin/python manage.py seed_indicators
+/app/.venv/bin/python manage.py import_events events/batches/2026-12-08.csv
+/app/.venv/bin/python manage.py import_events events/batches/2026-12-08-upcoming.csv
+/app/.venv/bin/python manage.py createsuperuser
+exit
+```
+
+The seed and import commands are idempotent. Use the batches needed by a new
+environment rather than blindly repeating historical batches during every
+deploy. The local development database and its users are not copied to Fly.
+
+### Status, logs, and production checks
+
+```bash
+fly status --app oss-market-calendar
+fly machine list --app oss-market-calendar
+fly scale show --app oss-market-calendar
+fly volumes list --app oss-market-calendar
+fly secrets list --app oss-market-calendar
+fly logs --app oss-market-calendar                 # stream; Ctrl+C to stop
+fly logs --app oss-market-calendar --no-tail       # recent lines, then exit
+fly ssh console --app oss-market-calendar -C "/app/.venv/bin/python /app/manage.py check --deploy"
+```
+
+The deployed acceptance check is HTTPS at
+`https://oss-market-calendar.fly.dev/`, successful CSS/htmx responses under
+`/static/`, a working `/admin/` login, and unchanged event/indicator counts after
+`fly apps restart oss-market-calendar`.
+
+To verify SMTP connectivity and authentication **without sending email**, open a
+Django shell through `fly ssh console` and run:
+
+```python
+from django.core.mail import get_connection
+
+connection = get_connection()
+connection.open()
+connection.close()
+```
+
+### Rollback
+
+List recent releases and their immutable image references:
+
+```bash
+fly releases --image --app oss-market-calendar
+```
+
+Deploy a known-good image:
+
+```bash
+fly deploy --app oss-market-calendar --image <previous-image-reference>
+```
+
+An image rollback does **not** reverse database migrations or restore data—the
+same `/data` volume remains attached. Prefer a forward fix for incompatible
+schema/data changes, and take a snapshot before risky maintenance.
+
+### Snapshots and backups
+
+Fly takes daily volume snapshots, retained for five days by default. List the
+volume ID, create an on-demand snapshot, and inspect retention with:
+
+```bash
+fly volumes list --app oss-market-calendar
+fly volumes snapshots create <volume-id>
+fly volumes snapshots list <volume-id>
+fly volumes update <volume-id> --snapshot-retention 14
+```
+
+Snapshots restore into a new volume of equal or greater size. They may omit very
+recent writes and are not a substitute for a separate logical backup/recovery
+procedure. Never destroy the only production volume as part of a rollback.
+
+### Troubleshooting
+
+- **Repeated Gunicorn `SIGKILL` / `Out of memory`:** the app needs more than
+  256 MB with its current dependencies. Keep one worker and use
+  `fly scale memory 512 --app oss-market-calendar`; inspect with
+  `fly scale show` and `fly logs`.
+- **Stopped Machine:** use the ID from `fly machine list`, then
+  `fly machine start <machine-id> --app oss-market-calendar` and
+  `fly machine wait <machine-id> --app oss-market-calendar --state started`.
+- **`fly ssh console -C` reports `cd: executable file not found`:** `-C` does
+  not implicitly start a shell. Use absolute paths such as
+  `-C "/app/.venv/bin/python /app/manage.py check --deploy"` instead of `cd`.
+- **Missing static assets:** confirm WhiteNoise is immediately after Django's
+  `SecurityMiddleware`, rebuild so `collectstatic` runs, and check
+  `/static/css/main.css` and `/static/js/htmx.min.js`.
+- **Region rejected:** choose a region returned by `fly platform regions` and
+  keep `primary_region`, the volume, and the Machine in the same region.
+
+### GA4 and internal-traffic filtering
+
+`DJANGO_GA4_MEASUREMENT_ID` is a public `G-…` identifier, not a credential. When
+set in `fly.toml`, `config.context_processors.analytics` exposes it to
+`templates/base.html`; when blank, no analytics script is emitted. Create a GA4
+web data stream for `https://oss-market-calendar.fly.dev`, deploy the tag, and
+check **GA4 → Realtime** from a non-filtered connection.
+
+To exclude the maintainer's traffic:
+
+1. In GA4, open **Admin → Data streams → the web stream → Configure tag settings
+   → Define internal traffic** and create an `internal` rule for the current
+   IPv4/IPv6 address.
+2. Open **Admin → Data filters → Create filter → Internal Traffic**, choose
+   **Exclude**, and start in **Testing**.
+3. Verify the test dimension, then set the filter to **Active**. Allow 24–36
+   hours when assessing filter behaviour.
+
+Active exclusions permanently remove matching events from GA4 processing. A
+dynamic home IP needs periodic rule updates or a fixed VPN egress address. Keep
+IP addresses out of git and Linear, and configure privacy/consent notices as
+appropriate for the audience.
 
 ## Roadmap
 
