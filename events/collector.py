@@ -487,9 +487,10 @@ def reconciliation_due(now: datetime) -> bool:
     if state is None:
         return True
     if state.last_reconciliation_at is not None:
-        completed_today = (
-            timezone.localtime(state.last_reconciliation_at).date() == local_now.date()
-        )
+        # Credit the Sydney day whose sweep was attempted, not a possibly later
+        # completion day. A catch-up crossing midnight must not skip the new day.
+        reconciliation_day = state.last_reconciliation_attempt_at or state.last_reconciliation_at
+        completed_today = timezone.localtime(reconciliation_day).date() == local_now.date()
         if completed_today:
             return False
     if state.last_reconciliation_attempt_at is not None:

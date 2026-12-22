@@ -1945,6 +1945,7 @@ class CollectorEngineTests(CollectorTestCase):
         self.assertEqual(state.last_reconciliation_attempt_at, started)
         self.assertEqual(state.last_reconciliation_at, completed)
         self.assertFalse(reconciliation_due(completed + timedelta(minutes=30)))
+        self.assertTrue(reconciliation_due(sydney_datetime(2026, 12, 17, 3, 0)))
         self.assertTrue(reconciliation_due(sydney_datetime(2026, 12, 18, 3, 0)))
 
     def test_filtered_reconciliation_does_not_complete_global_daily_sweep(self) -> None:

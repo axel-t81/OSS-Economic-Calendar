@@ -142,7 +142,8 @@ state is deliberately conservative:
 - `CollectorState.last_reconciliation_attempt_at` records every full, unfiltered,
   non-dry reconciliation attempt, before publisher work begins;
 - `last_reconciliation_at` records the actual completion time of a full sweep with no
-  failed source release;
+  failed source release; success covers the attempt's Sydney date, so a late sweep that
+  crosses midnight does not suppress the new day's scheduled reconciliation;
 - a failed full sweep is eligible again after 15 minutes, up to three failed full
   attempts in one Sydney day; after the third failure, automatic sweeping pauses until
   the next day rather than looping on a permanent parser/access failure;
