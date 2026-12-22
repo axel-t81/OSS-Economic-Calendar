@@ -94,9 +94,9 @@ validates; `--dry-run` shows what would change.
 registered ABS, RBA, Westpac, ANZ, Ai Group, NAB, and Cotality adapters. The active
 catalogue has **57 indicators: 46 automated and 11 manual-only**. The
 [publisher support matrix](docs/publisher-support.md) lists every supported indicator,
-exact discovery route and exclusion, including the Westpac Leading Index basis mismatch,
-three preliminary-building-approvals exclusions, six S&P Global PMIs, and the TD-MI
-Inflation Gauge. Unlisted or excluded series remain on the manual CSV path above; the
+exact discovery route and exclusion, including the discovery-limited Westpac Leading Index
+six-month annualised series, three preliminary-building-approvals exclusions, six S&P
+Global PMIs, and the TD-MI Inflation Gauge. Unlisted or excluded series remain on the
 collector never guesses a value, derives a different basis, or uses a third-party actual.
 S&P and TD-MI have no adapter registration, so their events never enter due collection,
 retries, or reconciliation. See the matrix's access decisions and recovery runbooks.

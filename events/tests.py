@@ -266,6 +266,37 @@ class SeedIndicatorsCommandTests(TestCase):
         self.assertEqual(old.events.count(), 1)
         self.assertEqual(Indicator.objects.count(), 57)
 
+    def test_westpac_leading_rename_preserves_identity_and_corrects_measure(self) -> None:
+        old = Indicator.objects.create(
+            name="Westpac-Melbourne Institute Leading Index of Economic Activity (MoM)",
+            frequency=Indicator.Frequency.MONTHLY,
+            measure=Indicator.Measure.MOM,
+            unit="%",
+            source=Indicator.Source.WESTPAC_MI,
+            source_release="Westpac-Melbourne Institute Leading Index of Economic Activity",
+        )
+        event = Event.objects.create(
+            indicator=old,
+            reference_period=date(2026, 11, 1),
+            release_at=sydney_datetime(2026, 12, 16, 10, 30),
+        )
+        indicator_pk, slug, event_pk = old.pk, old.slug, event.pk
+
+        management.call_command("seed_indicators")
+
+        old.refresh_from_db()
+        event.refresh_from_db()
+        self.assertEqual(old.pk, indicator_pk)
+        self.assertEqual(old.slug, slug)
+        self.assertEqual(
+            old.name,
+            "Westpac-Melbourne Institute Leading Index of Economic Activity (6-month annualised)",
+        )
+        self.assertEqual(old.measure, Indicator.Measure.SIX_MONTH_ANNUALISED)
+        self.assertEqual(old.standard_name, "Leading Economic Index (6-month annualised)")
+        self.assertEqual(event.pk, event_pk)
+        self.assertEqual(event.indicator_id, indicator_pk)
+
     def test_reseed_does_not_reactivate_retired(self) -> None:
         management.call_command("seed_indicators")
         indicator = Indicator.objects.get(name="Unemployment Rate")

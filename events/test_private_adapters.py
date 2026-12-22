@@ -19,7 +19,7 @@ from .adapters.ai_group import register_adapters as register_ai_group
 from .adapters.anz import JOB_ADS_MOM, JOB_ADS_RELEASE, JobAdsAdapter
 from .adapters.anz import register_adapters as register_anz
 from .adapters.westpac import (
-    LEADING_MOM,
+    LEADING_ANNUALISED,
     SENTIMENT_INDEX,
     SENTIMENT_RELEASE,
     ConsumerSentimentAdapter,
@@ -100,9 +100,10 @@ class PrivatePublisherAdapterTests(TestCase):
             unit="index",
         )
         cls.leading = cls.indicator(
-            LEADING_MOM,
+            LEADING_ANNUALISED,
             Indicator.Source.WESTPAC_MI,
             "Westpac-Melbourne Institute Leading Index of Economic Activity",
+            measure="6m_ann",
         )
         cls.anz = cls.indicator(JOB_ADS_MOM, Indicator.Source.ANZ, JOB_ADS_RELEASE)
         cls.industry = cls.indicator(
