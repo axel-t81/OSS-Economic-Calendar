@@ -26,6 +26,13 @@ and exits nonzero so Fly can restart the container. Do not add a second Machine 
 autoscaled replica against the same SQLite database. The single-Machine/volume shape
 is part of the collector's concurrency control, not an optional optimization.
 
+> **Fly trial limitation:** a log saying `Trial machine stopping. To run for longer than
+> 5m0s, add a credit card` means the Machine is not always on, regardless of
+> `auto_stop_machines = "off"`. Add billing through [Fly's trial page](https://fly.io/trial)
+> before claiming continuous collector operation. HTTP/SSH activity can wake a stopped
+> trial Machine and persisted retries recover, but that is not the +2-minute production
+> guarantee.
+
 The normal production database path is `/data/db.sqlite3`. Two lock files live beside
 it:
 
@@ -98,11 +105,20 @@ For each deploy or restart, collect evidence that:
 - a second runner is not active; and
 - the next genuine due event is collected without a manual CSV intervention.
 
-To restart deliberately:
+To restart a running app deliberately:
 
 ```bash
 fly apps restart oss-market-calendar
 fly logs --app oss-market-calendar
+```
+
+If the Machine is already stopped, start it explicitly instead (an app restart alone
+may leave it stopped):
+
+```bash
+fly machine list --app oss-market-calendar
+fly machine start <machine-id> --app oss-market-calendar
+fly machine wait <machine-id> --app oss-market-calendar --state started
 ```
 
 Restarting is not a data reset. Event values, attempt history, retry deadlines, and
@@ -110,7 +126,9 @@ reconciliation state remain on the volume. After downtime, persisted due retries
 selected when their deadlines have passed. If the scheduled 03:00 Sydney reconciliation
 was missed, the runner starts it after startup when it is due. A recent failed full
 attempt is retried after 15 minutes, with at most three failed full attempts in one
-Sydney day; the next automatic sweep then waits for the following day.
+Sydney day; the next automatic sweep then waits for the following day. The 15-minute
+retry applies only at or after that day's 03:00 schedule. If a failed sweep's next
+Sydney day is still before 03:00, the next full run waits until 03:00 instead.
 
 Use the [README deployment section](../README.md#deploying-to-flyio) for secrets,
 snapshots, rollback, and Fly troubleshooting. An image rollback does not reverse
@@ -220,13 +238,16 @@ adapter/tick failure inside the runner is logged without killing subsequent tick
 
 ## Lock inspection and recovery
 
-Inspect paths and processes from the production shell:
+Inspect paths and processes from the production shell. The production image does not
+include `ps`; use `/proc` to confirm both supervised processes:
 
 ```bash
-ls -l /data/db.sqlite3 /data/db.sqlite3.collector.lock \
-  /data/db.sqlite3.collector.runner.lock
-ps -ef
+/bin/ls -l /data
+/app/.venv/bin/python -c 'import glob; print("\n".join(p+": "+open(p,"rb").read().replace(b"\0",b" ").decode() for p in glob.glob("/proc/[0-9]*/cmdline")))'
 ```
+
+The process list should include `/bin/bash ./docker-entrypoint.sh`,
+`python manage.py refresh_results --run`, and Gunicorn with its worker.
 
 Then correlate with `fly machine list`, `fly status`, and recent logs. Distinguish:
 
