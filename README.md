@@ -214,6 +214,13 @@ Gunicorn worker and one 1 GB volume mounted at `/data`. Keep the single-Machine
 shape: Fly does not replicate SQLite between volumes, so adding another Machine
 would create an independent, diverging database.
 
+An always-on collector also requires a Machine that Fly will keep running. If logs say
+`Trial machine stopping. To run for longer than 5m0s, add a credit card`, resolve that
+limitation through [Fly billing](https://fly.io/trial). `auto_stop_machines = "off"`
+does not override the trial stop. A stopped Machine can be started explicitly and its
+persisted retries will recover, but wake-on-request operation is not the +2-minute
+release guarantee.
+
 ### Prerequisites and first-time setup
 
 Install Python 3.13+, uv, Docker, and

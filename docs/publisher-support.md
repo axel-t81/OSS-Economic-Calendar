@@ -122,6 +122,12 @@ The Financial Aggregates rows are returned as one atomic source-release result.
 Commodity evidence includes both current and prior release URLs when previous is
 filled. Cash-rate evidence likewise retains the preceding statement URL when used.
 
+**Live-access caveat (2026-12-22):** the initial Fly production reconciliation received
+HTTP 403 from the Financial Aggregates, Commodity Prices, and media-release yearly index
+routes. Parser fixtures and earlier successful reads elsewhere do not prove access from
+Fly. Until a current on-time production collection succeeds through these official
+routes, retain reviewed CSV fallback and do not bypass the access restriction.
+
 ## Westpac–Melbourne Institute
 
 | Source release | Exact supported indicators | Publisher mapping and evidence |
@@ -184,11 +190,12 @@ that cannot be aligned unambiguously all fail closed. In those cases retain revi
 maintenance; the collector must not guess a document URL or substitute narrative, state, trend, or
 non-seasonally-adjusted figures.
 
-**Live-access caveat:** deterministic fixtures prove the parser's behavior, not that the current NAB
-index, article, and PDF are reachable from the Fly production environment. No new live-access
-verification is claimed here. A real, on-time production release must be checked through the complete
-index → article → PDF route before this operational path is treated as proven; access failure remains
-on the reviewed CSV fallback rather than weakening the parser checks.
+**Live-access caveat (2026-12-22):** the initial Fly production reconciliation received
+HTTP 403 from NAB's economic-commentary index. Deterministic fixtures prove the parser's
+behavior, not that the current NAB index → article → PDF route is reachable from Fly.
+A current on-time production collection must succeed through the complete route before
+this operational path is treated as proven; access failure remains on the reviewed CSV
+fallback rather than weakening parser checks or bypassing the restriction.
 
 ## Cotality
 
