@@ -126,7 +126,9 @@ reconciliation state remain on the volume. After downtime, persisted due retries
 selected when their deadlines have passed. If the scheduled 03:00 Sydney reconciliation
 was missed, the runner starts it after startup when it is due. A recent failed full
 attempt is retried after 15 minutes, with at most three failed full attempts in one
-Sydney day; the next automatic sweep then waits for the following day.
+Sydney day; the next automatic sweep then waits for the following day. The 15-minute
+retry applies only at or after that day's 03:00 schedule. If a failed sweep's next
+Sydney day is still before 03:00, the next full run waits until 03:00 instead.
 
 Use the [README deployment section](../README.md#deploying-to-flyio) for secrets,
 snapshots, rollback, and Fly troubleshooting. An image rollback does not reverse
