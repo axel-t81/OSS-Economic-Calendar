@@ -135,7 +135,9 @@ uv run python manage.py refresh_results --reconcile --event-id 123 --force
 
 Force does **not** bypass the release+2-minute embargo, exact adapter allow-list, or
 publisher validation. It cannot make a manual-only series collectible and cannot be
-used without `--event-id` or `--indicator`.
+used without `--event-id` or `--indicator`. If a forced refresh of an already-collected
+event fails, the attempt and diagnostic are recorded without changing its collected
+status or requeuing it for due-mode polling.
 
 Run an independent reconciliation manually:
 
@@ -154,10 +156,11 @@ uv run python manage.py refresh_results --run
 ```
 
 A full, unfiltered, non-dry reconciliation records its attempt time. Only a full sweep
-with no failed source release records completion; failed sweeps become eligible again
-after 15 minutes. Filtered, forced, or dry reconciliation does not alter global
-scheduler state. `--run` cannot be combined with one-shot modes, filters, `--force`,
-`--reconcile`, or `--dry-run`.
+with no failed source release records completion. Failed sweeps become eligible again
+after 15 minutes, up to three failed full attempts per Sydney day; further automatic
+sweeps wait for the next day while logs/admin retain the persistent failure. Filtered,
+forced, or dry reconciliation does not alter global scheduler state. `--run` cannot be
+combined with one-shot modes, filters, `--force`, `--reconcile`, or `--dry-run`.
 
 The runner holds `<DJANGO_DB_PATH>.collector.runner.lock` for its lifetime. Each
 scheduled pass and manual one-shot separately holds the existing

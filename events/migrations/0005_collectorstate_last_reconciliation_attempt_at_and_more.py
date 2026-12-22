@@ -4,20 +4,35 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
-        ('events', '0004_collectorstate'),
+        ("events", "0004_collectorstate"),
     ]
 
     operations = [
         migrations.AddField(
-            model_name='collectorstate',
-            name='last_reconciliation_attempt_at',
-            field=models.DateTimeField(blank=True, help_text='When the last full daily reconciliation was attempted, successful or not.', null=True),
+            model_name="collectorstate",
+            name="last_reconciliation_attempt_at",
+            field=models.DateTimeField(
+                blank=True,
+                help_text="When the last full daily reconciliation was attempted, successful or not.",
+                null=True,
+            ),
+        ),
+        migrations.AddField(
+            model_name="collectorstate",
+            name="reconciliation_failure_count",
+            field=models.PositiveSmallIntegerField(
+                default=0,
+                help_text="Failed full reconciliation attempts since the last success or Sydney-day reset.",
+            ),
         ),
         migrations.AlterField(
-            model_name='collectorstate',
-            name='last_reconciliation_at',
-            field=models.DateTimeField(blank=True, help_text='When the last successful, unfiltered daily reconciliation finished.', null=True),
+            model_name="collectorstate",
+            name="last_reconciliation_at",
+            field=models.DateTimeField(
+                blank=True,
+                help_text="When the last successful, unfiltered daily reconciliation finished.",
+                null=True,
+            ),
         ),
     ]

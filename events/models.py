@@ -214,6 +214,10 @@ class CollectorState(models.Model):
         blank=True,
         help_text="When the last full daily reconciliation was attempted, successful or not.",
     )
+    reconciliation_failure_count = models.PositiveSmallIntegerField(
+        default=0,
+        help_text="Failed full reconciliation attempts since the last success or Sydney-day reset.",
+    )
 
     def __str__(self) -> str:
         if self.last_reconciliation_at is None:

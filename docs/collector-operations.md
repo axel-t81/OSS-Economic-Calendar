@@ -108,8 +108,9 @@ fly logs --app oss-market-calendar
 Restarting is not a data reset. Event values, attempt history, retry deadlines, and
 reconciliation state remain on the volume. After downtime, persisted due retries are
 selected when their deadlines have passed. If the scheduled 03:00 Sydney reconciliation
-was missed, the runner starts it after startup when it is due; a recent failed full
-attempt is retried after 15 minutes rather than on every tick.
+was missed, the runner starts it after startup when it is due. A recent failed full
+attempt is retried after 15 minutes, with at most three failed full attempts in one
+Sydney day; the next automatic sweep then waits for the following day.
 
 Use the [README deployment section](../README.md#deploying-to-flyio) for secrets,
 snapshots, rollback, and Fly troubleshooting. An image rollback does not reverse
@@ -142,7 +143,11 @@ state is deliberately conservative:
   non-dry reconciliation attempt, before publisher work begins;
 - `last_reconciliation_at` records the actual completion time of a full sweep with no
   failed source release;
-- a failed full sweep is eligible again after 15 minutes;
+- a failed full sweep is eligible again after 15 minutes, up to three failed full
+  attempts in one Sydney day; after the third failure, automatic sweeping pauses until
+  the next day rather than looping on a permanent parser/access failure;
+- `reconciliation_failure_count` tracks those daily failed attempts and resets on a
+  successful full sweep or when a new Sydney day's sweep begins;
 - filtered, forced, or dry reconciliation never changes either global scheduler field;
 - a successful filtered recovery does not falsely mark the daily global sweep complete.
 
@@ -201,7 +206,9 @@ still respects both safety boundaries:
 
 It does not make an S&P, TD-MI, Westpac Leading Index, or ABS preliminary-building-
 approvals exclusion collectible. It does not bypass publisher validation or permit a
-third-party actual.
+third-party actual. If a forced refresh of an already-collected event fails, its attempt
+and diagnostic are recorded but its `COLLECTED` status and next-attempt state are
+preserved; the historical diagnostic cannot pull it back into automatic retry polling.
 
 `--run` is the always-on mode and cannot be combined with `--event-id`, `--indicator`,
 `--force`, `--reconcile`, or `--dry-run`. A failed manual collection exits nonzero; an
@@ -322,7 +329,7 @@ Use the Django admin's related records together:
 | **Collection state** | Latest status, failed-attempt count, next retry, last success/error, parser and retrieval time. |
 | **Fetch attempts** | Append-only per-event success/failure history, publisher source, retrieval time, parser evidence. |
 | **Result revisions** | Append-only actual/previous old/new values linked to the fetch that supplied them. |
-| **Collector state** | Last full reconciliation attempt and last successful full completion. |
+| **Collector state** | Last full reconciliation attempt, last successful full completion, and bounded daily failure count. |
 
 The first automated value has a revision with a blank old value. A later publisher
 revision updates the existing `(indicator, reference_period)` event and records old/new

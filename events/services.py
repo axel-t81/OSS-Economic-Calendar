@@ -578,6 +578,7 @@ def record_failure(
     error: str,
     next_attempt_at: datetime | None = None,
     next_attempt_delays: Mapping[int, timedelta | None] | None = None,
+    preserve_status_for: Iterable[int] = (),
     retrieved_at: datetime | None = None,
     notes: str = "",
 ) -> list[FetchAttempt]:
@@ -589,12 +590,17 @@ def record_failure(
     and the event is left for the daily reconciliation sweep. ``next_attempt_delays``
     may instead give each event ID a delay from the actual attempt timestamp while
     keeping one fetch's failure attempts and state updates in this same transaction.
+    ``preserve_status_for`` records the failed attempt without requeuing those event
+    IDs, used when a forced diagnostic fails against an already-collected event.
     """
     targets = list(dict.fromkeys(events))
     retry_delays = dict(next_attempt_delays) if next_attempt_delays is not None else None
+    preserve_status = set(preserve_status_for)
     problems = _check_evidence(source_url, parser_version)
     if not targets:
         problems.append("no events to record")
+    elif not preserve_status <= {event.pk for event in targets}:
+        problems.append("preserve_status_for must contain only target event IDs")
     if not isinstance(error, str) or not error.strip():
         problems.append("error is required: a failed attempt must say why")
     if retry_delays is not None:
@@ -622,11 +628,16 @@ def record_failure(
             else:
                 delay = retry_delays[event.pk]
                 event_next_attempt = attempted_at + delay if delay is not None else None
-            status = (
-                CollectionState.Status.RETRYING
-                if event_next_attempt is not None
-                else CollectionState.Status.EXHAUSTED
-            )
+            state = CollectionState.objects.filter(event_id=event.pk).first()
+            if event.pk in preserve_status and state is not None:
+                status = state.status
+                event_next_attempt = state.next_attempt_at
+            else:
+                status = (
+                    CollectionState.Status.RETRYING
+                    if event_next_attempt is not None
+                    else CollectionState.Status.EXHAUSTED
+                )
             # By id, so nothing gets cached on the caller's instance (see _set_state).
             attempts.append(
                 FetchAttempt.objects.create(
@@ -640,7 +651,6 @@ def record_failure(
                     notes=notes,
                 )
             )
-            state = CollectionState.objects.filter(event_id=event.pk).first()
             _set_state(
                 event,
                 status=status,

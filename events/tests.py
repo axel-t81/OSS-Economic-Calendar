@@ -1878,6 +1878,30 @@ class CollectorEngineTests(CollectorTestCase):
         with self.assertRaisesMessage(ValueError, "force requires"):
             self.collector.run(now=NOW, force=True)
 
+    def test_failed_force_preserves_collected_state_and_due_exclusion(self) -> None:
+        self.run_at(NOW)
+        self.adapter.outcomes.append(CollectionFetchError("historical page unavailable"))
+
+        forced = self.run_at(
+            NOW + timedelta(days=1),
+            event_id=self.unemployment_event.pk,
+            force=True,
+        )
+
+        self.assertEqual(forced.failed_count, 1)
+        self.assertEqual(forced.releases[0].exhausted_events, ())
+        state = CollectionState.objects.get(event=self.unemployment_event)
+        self.assertEqual(state.status, CollectionState.Status.COLLECTED)
+        self.assertIsNone(state.next_attempt_at)
+        self.assertEqual(state.last_error, "historical page unavailable")
+        self.unemployment_event.refresh_from_db()
+        self.assertEqual(self.unemployment_event.actual, Decimal("4.9"))
+        ordinary = self.run_at(
+            NOW + timedelta(days=1),
+            event_id=self.unemployment_event.pk,
+        )
+        self.assertEqual(ordinary.event_count, 0)
+
     def test_failed_reconciliation_records_attempt_and_only_success_completes(self) -> None:
         self.adapter.outcomes.append(CollectionFetchError("publisher unavailable"))
         failed = self.run_at(NOW, reconcile=True)
@@ -1885,6 +1909,7 @@ class CollectorEngineTests(CollectorTestCase):
         self.assertFalse(failed.reconciliation_recorded)
         self.assertEqual(state.last_reconciliation_attempt_at, NOW)
         self.assertIsNone(state.last_reconciliation_at)
+        self.assertEqual(state.reconciliation_failure_count, 1)
         self.assertFalse(reconciliation_due(NOW + timedelta(minutes=14)))
         self.assertTrue(reconciliation_due(NOW + timedelta(minutes=15)))
 
@@ -1892,7 +1917,22 @@ class CollectorEngineTests(CollectorTestCase):
         state.refresh_from_db()
         self.assertTrue(succeeded.reconciliation_recorded)
         self.assertEqual(state.last_reconciliation_at, NOW + timedelta(minutes=15))
+        self.assertEqual(state.reconciliation_failure_count, 0)
         self.assertFalse(reconciliation_due(NOW + timedelta(minutes=30)))
+
+    def test_reconciliation_bounds_failed_full_sweeps_until_the_next_sydney_day(self) -> None:
+        for attempt in range(3):
+            moment = NOW + timedelta(minutes=15 * attempt)
+            self.adapter.outcomes.append(CollectionFetchError("permanent mapping change"))
+            report = self.run_at(moment, reconcile=True)
+            state = CollectorState.objects.get(pk=1)
+            self.assertEqual(report.failed_count, 1)
+            self.assertEqual(state.reconciliation_failure_count, attempt + 1)
+            self.assertIsNone(state.last_reconciliation_at)
+
+        self.assertFalse(reconciliation_due(NOW + timedelta(minutes=45)))
+        self.assertFalse(reconciliation_due(NOW + timedelta(hours=10)))
+        self.assertTrue(reconciliation_due(NOW + timedelta(days=1)))
 
     def test_reconciliation_completion_uses_the_actual_sydney_completion_day(self) -> None:
         started = sydney_datetime(2026, 12, 16, 23, 59)
