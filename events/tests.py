@@ -1882,13 +1882,15 @@ class CollectorEngineTests(CollectorTestCase):
         self.run_at(NOW)
         self.adapter.outcomes.append(CollectionFetchError("historical page unavailable"))
 
-        forced = self.run_at(
-            NOW + timedelta(days=1),
-            event_id=self.unemployment_event.pk,
-            force=True,
-        )
+        with self.assertLogs("events.collector", level="WARNING") as logs:
+            forced = self.run_at(
+                NOW + timedelta(days=1),
+                event_id=self.unemployment_event.pk,
+                force=True,
+            )
 
         self.assertEqual(forced.failed_count, 1)
+        self.assertIn(f"attempts={self.unemployment_event.pk}:0", "\n".join(logs.output))
         self.assertEqual(forced.releases[0].exhausted_events, ())
         state = CollectionState.objects.get(event=self.unemployment_event)
         self.assertEqual(state.status, CollectionState.Status.COLLECTED)

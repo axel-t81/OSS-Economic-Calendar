@@ -349,8 +349,19 @@ class Collector:
             state.event_id: state
             for state in CollectionState.objects.filter(event_id__in=[event.pk for event in events])
         }
+        preserve_status_for = {
+            event.pk
+            for event in events
+            if force
+            and event.pk in states
+            and states[event.pk].status == CollectionState.Status.COLLECTED
+        }
         attempt_counts = {
-            event.pk: (states[event.pk].attempt_count if event.pk in states else 0) + 1
+            event.pk: (
+                states[event.pk].attempt_count
+                if event.pk in preserve_status_for
+                else (states[event.pk].attempt_count if event.pk in states else 0) + 1
+            )
             for event in events
         }
         logger.warning(
@@ -365,17 +376,10 @@ class Collector:
         )
         exhausted_events = ()
         if not dry_run:
-            preserve_status_for = {
-                event.pk
-                for event in events
-                if force
-                and event.pk in states
-                and states[event.pk].status == CollectionState.Status.COLLECTED
-            }
             delays = {}
             newly_exhausted = []
             for event in events:
-                failed_before = attempt_counts[event.pk] - 1
+                failed_before = states[event.pk].attempt_count if event.pk in states else 0
                 delays[event.pk] = (
                     self.retry_delays[failed_before]
                     if failed_before < len(self.retry_delays)
