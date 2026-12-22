@@ -137,7 +137,7 @@ Force does **not** bypass the release+2-minute embargo, exact adapter allow-list
 publisher validation. It cannot make a manual-only series collectible and cannot be
 used without `--event-id` or `--indicator`. If a forced refresh of an already-collected
 event fails, the attempt and diagnostic are recorded without changing its collected
-status or requeuing it for due-mode polling.
+status, consuming its retry budget, or requeuing it for due-mode polling.
 
 Run an independent reconciliation manually:
 

@@ -20,6 +20,15 @@ class Migration(migrations.Migration):
         ),
         migrations.AddField(
             model_name="collectorstate",
+            name="last_reconciliation_for_date",
+            field=models.DateField(
+                blank=True,
+                help_text="Sydney date whose full reconciliation last completed successfully.",
+                null=True,
+            ),
+        ),
+        migrations.AddField(
+            model_name="collectorstate",
             name="reconciliation_failure_count",
             field=models.PositiveSmallIntegerField(
                 default=0,

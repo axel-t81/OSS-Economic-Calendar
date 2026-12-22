@@ -142,8 +142,10 @@ state is deliberately conservative:
 - `CollectorState.last_reconciliation_attempt_at` records every full, unfiltered,
   non-dry reconciliation attempt, before publisher work begins;
 - `last_reconciliation_at` records the actual completion time of a full sweep with no
-  failed source release; success covers the attempt's Sydney date, so a late sweep that
-  crosses midnight does not suppress the new day's scheduled reconciliation;
+  failed source release;
+- `last_reconciliation_for_date` records the attempt's Sydney date only after that
+  success. Failed or interrupted attempts never advance it, and a late sweep crossing
+  midnight does not suppress the new day's scheduled reconciliation;
 - a failed full sweep is eligible again after 15 minutes, up to three failed full
   attempts in one Sydney day; after the third failure, automatic sweeping pauses until
   the next day rather than looping on a permanent parser/access failure;
@@ -208,8 +210,9 @@ still respects both safety boundaries:
 It does not make an S&P, TD-MI, Westpac Leading Index, or ABS preliminary-building-
 approvals exclusion collectible. It does not bypass publisher validation or permit a
 third-party actual. If a forced refresh of an already-collected event fails, its attempt
-and diagnostic are recorded but its `COLLECTED` status and next-attempt state are
-preserved; the historical diagnostic cannot pull it back into automatic retry polling.
+and diagnostic are recorded but its `COLLECTED` status, next-attempt state, and retry
+budget are preserved; the historical diagnostic cannot pull it back into automatic
+retry polling or exhaust its later retries.
 
 `--run` is the always-on mode and cannot be combined with `--event-id`, `--indicator`,
 `--force`, `--reconcile`, or `--dry-run`. A failed manual collection exits nonzero; an
@@ -330,7 +333,7 @@ Use the Django admin's related records together:
 | **Collection state** | Latest status, failed-attempt count, next retry, last success/error, parser and retrieval time. |
 | **Fetch attempts** | Append-only per-event success/failure history, publisher source, retrieval time, parser evidence. |
 | **Result revisions** | Append-only actual/previous old/new values linked to the fetch that supplied them. |
-| **Collector state** | Last full reconciliation attempt, last successful full completion, and bounded daily failure count. |
+| **Collector state** | Last full reconciliation attempt, actual successful completion, successfully covered Sydney date, and bounded daily failure count. |
 
 The first automated value has a revision with a blank old value. A later publisher
 revision updates the existing `(indicator, reference_period)` event and records old/new

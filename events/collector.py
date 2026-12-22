@@ -285,8 +285,17 @@ class Collector:
         if reconciliation_recorded:
             state = CollectorState.objects.get(pk=1)
             state.last_reconciliation_at = timezone.now()
+            state.last_reconciliation_for_date = timezone.localtime(
+                state.last_reconciliation_attempt_at
+            ).date()
             state.reconciliation_failure_count = 0
-            state.save(update_fields=["last_reconciliation_at", "reconciliation_failure_count"])
+            state.save(
+                update_fields=[
+                    "last_reconciliation_at",
+                    "last_reconciliation_for_date",
+                    "reconciliation_failure_count",
+                ]
+            )
         return RunReport(
             "force" if force else "reconcile" if reconcile else "due",
             results,
@@ -486,13 +495,13 @@ def reconciliation_due(now: datetime) -> bool:
     state = CollectorState.objects.filter(pk=1).first()
     if state is None:
         return True
-    if state.last_reconciliation_at is not None:
-        # Credit the Sydney day whose sweep was attempted, not a possibly later
-        # completion day. A catch-up crossing midnight must not skip the new day.
-        reconciliation_day = state.last_reconciliation_attempt_at or state.last_reconciliation_at
-        completed_today = timezone.localtime(reconciliation_day).date() == local_now.date()
-        if completed_today:
-            return False
+    completed_for_date = state.last_reconciliation_for_date
+    if completed_for_date is None and state.last_reconciliation_at is not None:
+        # Backward compatibility for state recorded before the explicit Sydney
+        # coverage date existed. New writes set it only after a successful sweep.
+        completed_for_date = timezone.localtime(state.last_reconciliation_at).date()
+    if completed_for_date == local_now.date():
+        return False
     if state.last_reconciliation_attempt_at is not None:
         attempted_today = (
             timezone.localtime(state.last_reconciliation_attempt_at).date() == local_now.date()

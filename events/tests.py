@@ -1892,6 +1892,7 @@ class CollectorEngineTests(CollectorTestCase):
         self.assertEqual(forced.releases[0].exhausted_events, ())
         state = CollectionState.objects.get(event=self.unemployment_event)
         self.assertEqual(state.status, CollectionState.Status.COLLECTED)
+        self.assertEqual(state.attempt_count, 0)
         self.assertIsNone(state.next_attempt_at)
         self.assertEqual(state.last_error, "historical page unavailable")
         self.unemployment_event.refresh_from_db()
@@ -1920,6 +1921,24 @@ class CollectorEngineTests(CollectorTestCase):
         self.assertEqual(state.reconciliation_failure_count, 0)
         self.assertFalse(reconciliation_due(NOW + timedelta(minutes=30)))
 
+    def test_failed_attempt_after_earlier_success_does_not_cover_today(self) -> None:
+        previous_day = NOW - timedelta(days=1)
+        self.run_at(previous_day, reconcile=True)
+        self.adapter.outcomes.append(CollectionFetchError("publisher unavailable"))
+
+        failed = self.run_at(NOW, reconcile=True)
+
+        state = CollectorState.objects.get(pk=1)
+        self.assertFalse(failed.reconciliation_recorded)
+        self.assertEqual(state.last_reconciliation_attempt_at, NOW)
+        self.assertEqual(state.last_reconciliation_at, previous_day)
+        self.assertEqual(
+            state.last_reconciliation_for_date,
+            timezone.localtime(previous_day).date(),
+        )
+        self.assertFalse(reconciliation_due(NOW + timedelta(minutes=14)))
+        self.assertTrue(reconciliation_due(NOW + timedelta(minutes=15)))
+
     def test_reconciliation_bounds_failed_full_sweeps_until_the_next_sydney_day(self) -> None:
         for attempt in range(3):
             moment = NOW + timedelta(minutes=15 * attempt)
@@ -1944,6 +1963,7 @@ class CollectorEngineTests(CollectorTestCase):
         self.assertTrue(report.reconciliation_recorded)
         self.assertEqual(state.last_reconciliation_attempt_at, started)
         self.assertEqual(state.last_reconciliation_at, completed)
+        self.assertEqual(state.last_reconciliation_for_date, date(2026, 12, 16))
         self.assertFalse(reconciliation_due(completed + timedelta(minutes=30)))
         self.assertTrue(reconciliation_due(sydney_datetime(2026, 12, 17, 3, 0)))
         self.assertTrue(reconciliation_due(sydney_datetime(2026, 12, 18, 3, 0)))

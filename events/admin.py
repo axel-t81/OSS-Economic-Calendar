@@ -180,6 +180,7 @@ class CollectorStateAdmin(AuditAdmin):
         "__str__",
         "last_reconciliation_at",
         "last_reconciliation_attempt_at",
+        "last_reconciliation_for_date",
         "reconciliation_failure_count",
     )
 

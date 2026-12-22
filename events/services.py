@@ -591,7 +591,8 @@ def record_failure(
     may instead give each event ID a delay from the actual attempt timestamp while
     keeping one fetch's failure attempts and state updates in this same transaction.
     ``preserve_status_for`` records the failed attempt without requeuing those event
-    IDs, used when a forced diagnostic fails against an already-collected event.
+    IDs or consuming their retry budget, used when a forced diagnostic fails against
+    an already-collected event.
     """
     targets = list(dict.fromkeys(events))
     retry_delays = dict(next_attempt_delays) if next_attempt_delays is not None else None
@@ -651,10 +652,15 @@ def record_failure(
                     notes=notes,
                 )
             )
+            attempt_count = (
+                state.attempt_count
+                if event.pk in preserve_status and state is not None
+                else (state.attempt_count if state is not None else 0) + 1
+            )
             _set_state(
                 event,
                 status=status,
-                attempt_count=(state.attempt_count if state is not None else 0) + 1,
+                attempt_count=attempt_count,
                 next_attempt_at=event_next_attempt,
                 last_attempt_at=attempted_at,
                 last_error=error,
