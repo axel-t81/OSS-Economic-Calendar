@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import mail, management
 from django.core.management.base import CommandError
@@ -82,6 +83,13 @@ class HomeViewTests(TestCase):
     def test_admin_login_reachable(self) -> None:
         response = self.client.get("/admin/login/")
         self.assertEqual(response.status_code, 200)
+
+
+class EmailConfigurationTests(TestCase):
+    def test_smtp_connection_has_a_finite_timeout_without_opening_a_socket(self) -> None:
+        connection = mail.get_connection(backend="django.core.mail.backends.smtp.EmailBackend")
+        self.assertEqual(connection.timeout, settings.EMAIL_TIMEOUT)
+        self.assertGreater(connection.timeout, 0)
 
 
 class IndicatorTests(TestCase):
@@ -1885,6 +1893,19 @@ class CollectorEngineTests(CollectorTestCase):
         self.assertTrue(succeeded.reconciliation_recorded)
         self.assertEqual(state.last_reconciliation_at, NOW + timedelta(minutes=15))
         self.assertFalse(reconciliation_due(NOW + timedelta(minutes=30)))
+
+    def test_reconciliation_completion_uses_the_actual_sydney_completion_day(self) -> None:
+        started = sydney_datetime(2026, 12, 16, 23, 59)
+        completed = sydney_datetime(2026, 12, 17, 0, 1)
+        with mock.patch("events.collector.timezone.now", return_value=completed):
+            report = self.collector.run(now=started, reconcile=True)
+
+        state = CollectorState.objects.get(pk=1)
+        self.assertTrue(report.reconciliation_recorded)
+        self.assertEqual(state.last_reconciliation_attempt_at, started)
+        self.assertEqual(state.last_reconciliation_at, completed)
+        self.assertFalse(reconciliation_due(completed + timedelta(minutes=30)))
+        self.assertTrue(reconciliation_due(sydney_datetime(2026, 12, 18, 3, 0)))
 
     def test_filtered_reconciliation_does_not_complete_global_daily_sweep(self) -> None:
         filtered = self.run_at(NOW, reconcile=True, event_id=self.unemployment_event.pk)

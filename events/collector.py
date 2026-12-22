@@ -267,7 +267,9 @@ class Collector:
             release.failed for release in results
         )
         if reconciliation_recorded:
-            CollectorState.objects.update_or_create(pk=1, defaults={"last_reconciliation_at": now})
+            CollectorState.objects.update_or_create(
+                pk=1, defaults={"last_reconciliation_at": timezone.now()}
+            )
         return RunReport(
             "force" if force else "reconcile" if reconcile else "due",
             results,

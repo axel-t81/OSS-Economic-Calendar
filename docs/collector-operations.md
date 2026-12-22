@@ -140,7 +140,8 @@ state is deliberately conservative:
 
 - `CollectorState.last_reconciliation_attempt_at` records every full, unfiltered,
   non-dry reconciliation attempt, before publisher work begins;
-- `last_reconciliation_at` records only a full sweep with no failed source release;
+- `last_reconciliation_at` records the actual completion time of a full sweep with no
+  failed source release;
 - a failed full sweep is eligible again after 15 minutes;
 - filtered, forced, or dry reconciliation never changes either global scheduler field;
 - a successful filtered recovery does not falsely mark the daily global sweep complete.
@@ -281,8 +282,10 @@ fly secrets set --app oss-market-calendar --stage \
 The existing SMTP and from-address settings must also be configured:
 `DJANGO_EMAIL_BACKEND`, `DJANGO_EMAIL_HOST`, `DJANGO_EMAIL_PORT`,
 `DJANGO_EMAIL_HOST_USER`, `DJANGO_EMAIL_HOST_PASSWORD`, `DJANGO_EMAIL_USE_TLS`, and
-`DJANGO_DEFAULT_FROM_EMAIL`. Staged secrets take effect on the next deploy. Use the
-README's SMTP connection check to test connectivity without sending a message.
+`DJANGO_DEFAULT_FROM_EMAIL`. `DJANGO_EMAIL_TIMEOUT` defaults to 30 seconds so a stalled
+SMTP connection cannot block collection indefinitely; set a positive finite override if
+needed. Staged secrets take effect on the next deploy. Use the README's SMTP connection
+check to test connectivity without sending a message.
 
 An alert is sent only when an event newly transitions to retry exhaustion; events that
 exhaust in the same pass can be grouped in one notification. There is no email for every

@@ -273,6 +273,8 @@ Optional collector setting:
 - `DJANGO_COLLECTOR_ALERT_EMAIL` — one recipient for retry-exhaustion notifications;
   uses the SMTP/from settings above. The recipient is not inherently secret, but it may
   be staged with `fly secrets` if preferred. Leave it unset to disable collector mail.
+- `DJANGO_EMAIL_TIMEOUT` — positive finite SMTP socket timeout in seconds (default 30),
+  preventing alert delivery from stalling collection indefinitely.
 
 See [.env.example](.env.example) for the corresponding local variables. Generate
 and stage the Django key without printing it (the `=-` form reads standard
