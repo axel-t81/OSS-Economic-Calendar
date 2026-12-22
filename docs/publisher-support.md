@@ -1,17 +1,72 @@
 # Publisher result support
 
+The active catalogue contains **57 indicators: 46 automated and 11 manual-only**.
 The collector has an explicit allow-list: an indicator is automated only when its
 exact catalogue name and `source_release` are registered below. Every actual and
 previous value comes from the publisher's own release. A missing, delayed, changed,
 or ambiguous current release fails the whole source-release update and leaves stored
-values unchanged. If an optional prior-period source needed only for `previous` is
-unavailable, the current actual is still collected, `previous` is left blank (an
-existing stored previous value is never cleared), and the evidence notes why.
-Exclusions remain maintainable through the committed CSV importer.
+economic values unchanged. If an optional prior-period source needed only for
+`previous` is unavailable, the current actual is still collected, `previous` is left
+blank (an existing stored previous value is never cleared), and the evidence notes why.
+Exclusions and failed automated releases remain maintainable through the committed CSV
+importer.
 
 Every registered event becomes due at Sydney `release_at + 2 minutes`. The normal
 bounded retries and independent daily reconciliation then apply as described in the
-[README](../README.md#automated-result-collection).
+[collector operations runbook](collector-operations.md). Manual-only events never enter
+due collection, retries, or reconciliation and receive no automated actual/previous
+writes.
+
+## Coverage and discovery map
+
+The detailed tables below name every indicator and its exact source release. This
+summary is the operational count and adapter/discovery index; an empty adapter entry
+is deliberate, not an implicit fallback to a generic parser.
+
+| Publisher | Active | Automated | Manual-only | Adapter and permitted discovery route |
+| --- | ---: | ---: | ---: | --- |
+| Australian Bureau of Statistics | 37 | 34 | 3 | `events/adapters/abs.py`; validated [ABS statistics](https://www.abs.gov.au/statistics) reference-period archive paths, with workbook links discovered on the matching release page. |
+| Reserve Bank of Australia | 5 | 5 | 0 | `events/adapters/rba.py`; [Financial Aggregates](https://www.rba.gov.au/statistics/frequency/fin-agg/) tables and RBA yearly [Commodity Prices](https://www.rba.gov.au/statistics/frequency/commodity-prices/) / [media-release](https://www.rba.gov.au/media-releases/) indexes leading to the matching release or policy statement. |
+| Westpac–Melbourne Institute | 2 | 1 | 1 | `events/adapters/westpac.py`; the [Consumer Sentiment topic](https://www.westpaciq.com.au/topic.consumersentiment)'s embedded article aggregator, restricted to the expected tag and discovered article. |
+| ANZ–Indeed | 1 | 1 | 0 | `events/adapters/anz.py`; [ANZ media archive](https://www.anz.com.au/newsroom/media/archive/), discovered year index, and Job Advertisements article cards. |
+| Australian Industry Group | 2 | 2 | 0 | `events/adapters/ai_group.py`; the current-month [Australian Industry Index](https://www.australianindustrygroup.com.au/news-insights/research-economics/australian-industry-index/) HTML release only, not a constructed archive/PDF URL. |
+| National Australia Bank | 2 | 2 | 0 | `events/adapters/nab.py`; [economic commentary](https://www.nab.com.au/business/insights/economic-commentary) index to a discovered survey article and then its full-report PDF. |
+| Cotality | 1 | 1 | 0 | `events/adapters/cotality.py`; [Cotality insights](https://www.cotality.com/au/insights/all-insights) article cards and discovered pagination, then the article's discovered full-report PDF on `discover.cotality.com`. |
+| S&P Global | 6 | 0 | 6 | None; the tested [official release calendar](https://www.pmi.spglobal.com/Public/Release/ReleaseDates) and other unattended discovery routes were not dependable. Use the manual runbook below. |
+| TD Securities–Melbourne Institute | 1 | 0 | 1 | None; no dependable permitted public discovery route was verified on 2026-12-22. Use the manual runbook below. |
+
+### Actual, previous, and revision policy
+
+Each publisher section specifies the exact table, row, label, units, statistical basis,
+and prior-period vintage. The adapter never substitutes a related series, derives a
+percentage from levels unless explicitly documented above, or fills a missing previous
+value by inference. A source release's rows are validated and written atomically;
+consensus, the release schedule, and `(indicator, reference_period)` identity are
+preserved. Repeated unchanged collection does not create duplicate events or economic
+value revisions.
+
+The first automated value and every later actual/previous change create append-only
+`FetchAttempt` and `ResultRevision` audit records with publisher URL, retrieval time,
+parser version, evidence, and old/new values. Daily full reconciliation rechecks missing
+results and the recent revision window (45 days by default), so an exhausted retry
+sequence or a publisher revision can be recovered without creating a new event. Filtered
+one-shots and dry-runs do not mark the global sweep complete. Operational state,
+reconciliation-attempt semantics, forced refresh, and audit inspection are covered in
+the [collector operations runbook](collector-operations.md#audit-and-revisions).
+
+For any manual-only indicator or failed automated route, obtain the publisher release
+through a permitted manual route, review the exact actual/previous labels and vintages,
+and retain its URL and concise evidence in the batch. Never substitute a third-party
+actual. Preview and apply the batch with the existing importer:
+
+```bash
+uv run python manage.py import_events events/batches/<batch>.csv --dry-run
+uv run python manage.py import_events events/batches/<batch>.csv
+```
+
+The importer is all-row atomic, upserts `(indicator, reference_period)`, and never
+clears a stored value with a blank cell. CSV recovery does not fabricate collector fetch
+or revision evidence; the dry-run/output and committed batch are its audit trail.
 
 ## Australian Bureau of Statistics
 
@@ -129,6 +184,12 @@ that cannot be aligned unambiguously all fail closed. In those cases retain revi
 maintenance; the collector must not guess a document URL or substitute narrative, state, trend, or
 non-seasonally-adjusted figures.
 
+**Live-access caveat:** deterministic fixtures prove the parser's behavior, not that the current NAB
+index, article, and PDF are reachable from the Fly production environment. No new live-access
+verification is claimed here. A real, on-time production release must be checked through the complete
+index → article → PDF route before this operational path is treated as proven; access failure remains
+on the reviewed CSV fallback rather than weakening the parser checks.
+
 ## Cotality
 
 | Source release | Exact supported indicators | Publisher mapping and evidence |
@@ -146,6 +207,38 @@ constructed. An unavailable or ambiguous discovery path, access restriction, emb
 inconsistency, article/PDF mismatch, or ambiguous national table fails closed to reviewed manual CSV
 maintenance. The stored source is the discovered PDF, with concise article, national-table, and
 vintage evidence rather than retained document content.
+
+## TD Securities–Melbourne Institute
+
+The single active TD-MI catalogue indicator is **manual-only**. No adapter is registered,
+so it never enters the +2-minute queue, retries, or reconciliation and receives no
+automated actual/previous writes.
+
+| Exact source release | Exact excluded indicator | Manual-only reason |
+| --- | --- | --- |
+| `TD Securities-Melbourne Institute Inflation Gauge` | `TD Securities-Melbourne Institute Inflation Gauge (MoM)` | No dependable permitted public discovery route was verified on 2026-12-22. |
+
+That decision does not assert additional endpoint or live-access test results, and it
+does not justify constructing an unverified URL, bypassing an access restriction, or
+using a third-party actual. The metadata module `events/adapters/td_mi.py` contains no
+economic values and no collector registration.
+
+### Manual recovery runbook
+
+1. Obtain the actual publisher release through a permitted manual route. Check its exact
+   title, reference month, and MoM series label; do not substitute an annual movement,
+   index level, another inflation release, or a derived value.
+2. Enter actual and previous only when the matching values are explicitly printed and
+   reviewed. Leave an uncertain value blank rather than guessing; blank cells never
+   clear stored values. Retain the publisher URL in `source_url` and concise
+   release/label/period evidence in `notes`.
+3. Follow [README → Adding events](../README.md#adding-events), then preview and apply
+   the reviewed batch with `import_events --dry-run` followed by `import_events`, using
+   the commands in the [CSV fallback](#actual-previous-and-revision-policy) above.
+
+This path preserves event identity and atomic validation without generating collector
+fetch attempts. Future automation requires a newly verified permitted discovery route
+and a fresh exact-series adapter review.
 
 ## S&P Global
 
@@ -221,5 +314,5 @@ headline versus trend/annual wording and duplicate archive articles, Westpac
 current/previous lead text and observed wording variants, Ai Group negative levels
 and release-basis enforcement, NAB revised Table 1 previous values and atomic rollback,
 Cotality publication/reference-month differences and original-versus-revised vintages,
-document discovery/access failures, malformed PDFs, S&P manual-only exclusions and
+document discovery/access failures, malformed PDFs, S&P and TD-MI manual-only exclusions and
 no-collection behavior, and exact registry timing.

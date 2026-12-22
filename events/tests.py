@@ -1,5 +1,7 @@
 """Tests: site smoke tests, models, management commands, admin, and calendar views."""
 
+import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.request
@@ -10,8 +12,9 @@ from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.core import management
+from django.core import mail, management
 from django.core.management.base import CommandError
 from django.db import IntegrityError
 from django.db.models import ProtectedError
@@ -24,6 +27,7 @@ from .collector import (
     CollectionFetchError,
     Collector,
     CollectorLock,
+    RunnerLock,
     SourceResult,
     reconciliation_due,
 )
@@ -79,6 +83,13 @@ class HomeViewTests(TestCase):
     def test_admin_login_reachable(self) -> None:
         response = self.client.get("/admin/login/")
         self.assertEqual(response.status_code, 200)
+
+
+class EmailConfigurationTests(TestCase):
+    def test_smtp_connection_has_a_finite_timeout_without_opening_a_socket(self) -> None:
+        connection = mail.get_connection(backend="django.core.mail.backends.smtp.EmailBackend")
+        self.assertEqual(connection.timeout, settings.EMAIL_TIMEOUT)
+        self.assertGreater(connection.timeout, 0)
 
 
 class IndicatorTests(TestCase):
@@ -1845,6 +1856,120 @@ class CollectorEngineTests(CollectorTestCase):
         )
         self.assertEqual(FetchAttempt.objects.count(), 2)
 
+    def test_force_refreshes_an_old_collected_event_but_not_before_release(self) -> None:
+        self.run_at(NOW)
+        Event.objects.filter(pk=self.unemployment_event.pk).update(
+            release_at=NOW - timedelta(days=100)
+        )
+        ordinary = self.run_at(NOW, event_id=self.unemployment_event.pk)
+        self.assertEqual(ordinary.event_count, 0)
+
+        forced = self.run_at(NOW, event_id=self.unemployment_event.pk, force=True)
+
+        self.assertEqual(forced.mode, "force")
+        self.assertEqual(forced.event_count, 1)
+        future = Event.objects.create(
+            indicator=self.unemployment,
+            reference_period=date(2026, 11, 1),
+            release_at=NOW - timedelta(minutes=1),
+        )
+        early = self.run_at(NOW, event_id=future.pk, force=True)
+        self.assertEqual(early.event_count, 0)
+        with self.assertRaisesMessage(ValueError, "force requires"):
+            self.collector.run(now=NOW, force=True)
+
+    def test_failed_force_preserves_collected_state_and_due_exclusion(self) -> None:
+        self.run_at(NOW)
+        self.adapter.outcomes.append(CollectionFetchError("historical page unavailable"))
+
+        with self.assertLogs("events.collector", level="WARNING") as logs:
+            forced = self.run_at(
+                NOW + timedelta(days=1),
+                event_id=self.unemployment_event.pk,
+                force=True,
+            )
+
+        self.assertEqual(forced.failed_count, 1)
+        self.assertIn(f"attempts={self.unemployment_event.pk}:0", "\n".join(logs.output))
+        self.assertEqual(forced.releases[0].exhausted_events, ())
+        state = CollectionState.objects.get(event=self.unemployment_event)
+        self.assertEqual(state.status, CollectionState.Status.COLLECTED)
+        self.assertEqual(state.attempt_count, 0)
+        self.assertIsNone(state.next_attempt_at)
+        self.assertEqual(state.last_error, "historical page unavailable")
+        self.unemployment_event.refresh_from_db()
+        self.assertEqual(self.unemployment_event.actual, Decimal("4.9"))
+        ordinary = self.run_at(
+            NOW + timedelta(days=1),
+            event_id=self.unemployment_event.pk,
+        )
+        self.assertEqual(ordinary.event_count, 0)
+
+    def test_failed_reconciliation_records_attempt_and_only_success_completes(self) -> None:
+        self.adapter.outcomes.append(CollectionFetchError("publisher unavailable"))
+        failed = self.run_at(NOW, reconcile=True)
+        state = CollectorState.objects.get(pk=1)
+        self.assertFalse(failed.reconciliation_recorded)
+        self.assertEqual(state.last_reconciliation_attempt_at, NOW)
+        self.assertIsNone(state.last_reconciliation_at)
+        self.assertEqual(state.reconciliation_failure_count, 1)
+        self.assertFalse(reconciliation_due(NOW + timedelta(minutes=14)))
+        self.assertTrue(reconciliation_due(NOW + timedelta(minutes=15)))
+
+        succeeded = self.run_at(NOW + timedelta(minutes=15), reconcile=True)
+        state.refresh_from_db()
+        self.assertTrue(succeeded.reconciliation_recorded)
+        self.assertEqual(state.last_reconciliation_at, NOW + timedelta(minutes=15))
+        self.assertEqual(state.reconciliation_failure_count, 0)
+        self.assertFalse(reconciliation_due(NOW + timedelta(minutes=30)))
+
+    def test_failed_attempt_after_earlier_success_does_not_cover_today(self) -> None:
+        previous_day = NOW - timedelta(days=1)
+        self.run_at(previous_day, reconcile=True)
+        self.adapter.outcomes.append(CollectionFetchError("publisher unavailable"))
+
+        failed = self.run_at(NOW, reconcile=True)
+
+        state = CollectorState.objects.get(pk=1)
+        self.assertFalse(failed.reconciliation_recorded)
+        self.assertEqual(state.last_reconciliation_attempt_at, NOW)
+        self.assertEqual(state.last_reconciliation_at, previous_day)
+        self.assertEqual(
+            state.last_reconciliation_for_date,
+            timezone.localtime(previous_day).date(),
+        )
+        self.assertFalse(reconciliation_due(NOW + timedelta(minutes=14)))
+        self.assertTrue(reconciliation_due(NOW + timedelta(minutes=15)))
+
+    def test_reconciliation_bounds_failed_full_sweeps_until_the_next_sydney_day(self) -> None:
+        for attempt in range(3):
+            moment = NOW + timedelta(minutes=15 * attempt)
+            self.adapter.outcomes.append(CollectionFetchError("permanent mapping change"))
+            report = self.run_at(moment, reconcile=True)
+            state = CollectorState.objects.get(pk=1)
+            self.assertEqual(report.failed_count, 1)
+            self.assertEqual(state.reconciliation_failure_count, attempt + 1)
+            self.assertIsNone(state.last_reconciliation_at)
+
+        self.assertFalse(reconciliation_due(NOW + timedelta(minutes=45)))
+        self.assertFalse(reconciliation_due(NOW + timedelta(hours=10)))
+        self.assertTrue(reconciliation_due(NOW + timedelta(days=1)))
+
+    def test_reconciliation_completion_uses_the_actual_sydney_completion_day(self) -> None:
+        started = sydney_datetime(2026, 12, 16, 23, 59)
+        completed = sydney_datetime(2026, 12, 17, 0, 1)
+        with mock.patch("events.collector.timezone.now", return_value=completed):
+            report = self.collector.run(now=started, reconcile=True)
+
+        state = CollectorState.objects.get(pk=1)
+        self.assertTrue(report.reconciliation_recorded)
+        self.assertEqual(state.last_reconciliation_attempt_at, started)
+        self.assertEqual(state.last_reconciliation_at, completed)
+        self.assertEqual(state.last_reconciliation_for_date, date(2026, 12, 16))
+        self.assertFalse(reconciliation_due(completed + timedelta(minutes=30)))
+        self.assertTrue(reconciliation_due(sydney_datetime(2026, 12, 17, 3, 0)))
+        self.assertTrue(reconciliation_due(sydney_datetime(2026, 12, 18, 3, 0)))
+
     def test_filtered_reconciliation_does_not_complete_global_daily_sweep(self) -> None:
         filtered = self.run_at(NOW, reconcile=True, event_id=self.unemployment_event.pk)
         self.assertFalse(filtered.reconciliation_recorded)
@@ -1939,12 +2064,38 @@ class RefreshResultsCommandTests(CollectorTestCase):
 
     def test_overlapping_runner_also_exits_immediately(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "collector.runner.lock"
+            with RunnerLock(path) as acquired:
+                self.assertTrue(acquired)
+                out, err = self.invoke("--run", lock_path=Path(tmp) / "collector.lock")
+        self.assertIn("Collector runner already running; no work performed", out)
+        self.assertNotIn("runner started", out)
+        self.assertEqual(err, "")
+        self.assertEqual(self.adapter.calls, [])
+
+    def test_runner_lock_does_not_block_a_one_shot_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with RunnerLock(Path(tmp) / "collector.runner.lock") as acquired:
+                self.assertTrue(acquired)
+                out, err = self.invoke("--dry-run", lock_path=Path(tmp) / "collector.lock")
+        self.assertIn("DRY RUN UPDATED", out)
+        self.assertEqual(err, "")
+        self.assertEqual(len(self.adapter.calls), 1)
+
+    def test_runner_skips_a_pass_while_a_one_shot_holds_the_collection_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "collector.lock"
-            with CollectorLock(path) as acquired:
+            with (
+                CollectorLock(path) as acquired,
+                mock.patch(
+                    "events.management.commands.refresh_results.time.sleep",
+                    side_effect=KeyboardInterrupt,
+                ),
+            ):
                 self.assertTrue(acquired)
                 out, err = self.invoke("--run", lock_path=path)
-        self.assertIn("Collector already running; no work performed", out)
-        self.assertNotIn("runner started", out)
+        self.assertIn("Collection pass already running; will retry next interval", out)
+        self.assertIn("Collector runner stopped", out)
         self.assertEqual(err, "")
         self.assertEqual(self.adapter.calls, [])
 
@@ -1969,6 +2120,27 @@ class RefreshResultsCommandTests(CollectorTestCase):
         self.assertEqual(len(self.adapter.calls), 1)
         self.assertTrue(CollectorState.objects.exists())
 
+    def test_runner_uses_start_to_start_minute_cadence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch(
+                    "events.management.commands.refresh_results.reconciliation_due",
+                    return_value=False,
+                ),
+                mock.patch(
+                    "events.management.commands.refresh_results.time.monotonic",
+                    side_effect=[100.0, 105.0],
+                ),
+                mock.patch(
+                    "events.management.commands.refresh_results.time.sleep",
+                    side_effect=KeyboardInterrupt,
+                ) as sleep,
+            ):
+                out, err = self.invoke("--run", lock_path=Path(tmp) / "collector.lock")
+        self.assertIn("Collector runner stopped", out)
+        self.assertEqual(err, "")
+        sleep.assert_called_once_with(55.0)
+
     def test_runner_survives_a_failed_tick_and_releases_its_lock(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "collector.lock"
@@ -1987,16 +2159,132 @@ class RefreshResultsCommandTests(CollectorTestCase):
                 out, err = self.invoke("--run", lock_path=path)
             with CollectorLock(path) as acquired:
                 self.assertTrue(acquired)
+            with RunnerLock(Path(tmp) / "collector.runner.lock") as acquired:
+                self.assertTrue(acquired)
         self.assertIn("Collector runner started", out)
         self.assertIn("Collector tick failed (RuntimeError)", err)
         self.assertNotIn("boom", err)
         self.assertIn("Collector runner stopped", out)
         logged.error.assert_called_once_with("Collector tick failed: %s", "RuntimeError")
 
+    def test_one_shot_failure_records_state_and_exits_nonzero(self) -> None:
+        self.adapter.outcomes.append(CollectionFetchError("publisher delayed"))
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesMessage(CommandError, "failed for 1 release"):
+                self.invoke(lock_path=Path(tmp) / "collector.lock")
+        state = CollectionState.objects.get(event=self.unemployment_event)
+        self.assertEqual(state.status, CollectionState.Status.RETRYING)
+        self.assertEqual(state.last_error, "publisher delayed")
+
+    def test_exhaustion_alert_is_actionable_and_not_repeated_by_reconciliation(self) -> None:
+        self.collector.retry_delays = (timedelta(minutes=4),)
+        CollectionState.objects.create(
+            event=self.unemployment_event,
+            status=CollectionState.Status.RETRYING,
+            attempt_count=1,
+            next_attempt_at=NOW,
+        )
+        self.adapter.outcomes.append(CollectionFetchError("still unavailable"))
+        with (
+            self.settings(
+                COLLECTOR_ALERT_EMAIL="maintainer@example.com",
+                EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+            ),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            with self.assertRaises(CommandError):
+                self.invoke(lock_path=Path(tmp) / "collector.lock")
+            self.assertEqual(len(mail.outbox), 1)
+            message = mail.outbox[0]
+            self.assertEqual(message.to, ["maintainer@example.com"])
+            self.assertIn(f"Event: {self.unemployment_event}", message.body)
+            self.assertIn(
+                f"--event-id {self.unemployment_event.pk} --force",
+                message.body,
+            )
+            self.adapter.outcomes.append(CollectionFetchError("still unavailable"))
+            with self.assertRaises(CommandError):
+                self.invoke(
+                    "--reconcile",
+                    "--event-id",
+                    self.unemployment_event.pk,
+                    lock_path=Path(tmp) / "collector.lock",
+                )
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_alert_delivery_failure_does_not_replace_collection_result(self) -> None:
+        self.collector.retry_delays = (timedelta(minutes=4),)
+        CollectionState.objects.create(
+            event=self.unemployment_event,
+            status=CollectionState.Status.RETRYING,
+            attempt_count=1,
+            next_attempt_at=NOW,
+        )
+        self.adapter.outcomes.append(CollectionFetchError("still unavailable"))
+        with (
+            self.settings(COLLECTOR_ALERT_EMAIL="maintainer@example.com"),
+            mock.patch(
+                "events.management.commands.refresh_results.send_mail",
+                side_effect=RuntimeError("SMTP credentials"),
+            ),
+            mock.patch("events.management.commands.refresh_results.logger") as logged,
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            with self.assertRaisesMessage(CommandError, "failed for 1 release"):
+                self.invoke(lock_path=Path(tmp) / "collector.lock")
+        logged.error.assert_called_once_with(
+            "Collector exhaustion alert failed: %s", "RuntimeError"
+        )
+        self.assertEqual(
+            CollectionState.objects.get(event=self.unemployment_event).status,
+            CollectionState.Status.EXHAUSTED,
+        )
+
+    def test_process_crash_releases_the_persistent_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "collector.lock"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    (
+                        "import fcntl, os, sys; "
+                        "handle = open(sys.argv[1], 'a+'); "
+                        "fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB); "
+                        "os._exit(1)"
+                    ),
+                    str(path),
+                ],
+                check=False,
+            )
+            self.assertNotEqual(completed.returncode, 0)
+            with CollectorLock(path) as acquired:
+                self.assertTrue(acquired)
+
     def test_run_rejects_one_shot_options(self) -> None:
-        for args in (("--run", "--dry-run"), ("--run", "--reconcile"), ("--run", "--event-id", 1)):
+        for args in (
+            ("--run", "--dry-run"),
+            ("--run", "--reconcile"),
+            ("--run", "--event-id", 1),
+            ("--run", "--force"),
+        ):
             with self.subTest(args=args), self.assertRaises(CommandError):
                 self.invoke(*args, lock_path=Path(tempfile.gettempdir()) / "unused.lock")
+        with self.assertRaisesMessage(CommandError, "--force requires"):
+            self.invoke("--force", lock_path=Path(tempfile.gettempdir()) / "unused.lock")
+
+
+class ProductionEntrypointTests(TestCase):
+    def test_single_container_supervises_web_and_collector_after_migrations(self) -> None:
+        script = (Path(__file__).resolve().parents[1] / "docker-entrypoint.sh").read_text()
+        migrate = script.index("python manage.py migrate --noinput")
+        collector = script.index("python manage.py refresh_results --run &")
+        web = script.index("gunicorn config.wsgi:application")
+        self.assertLess(migrate, collector)
+        self.assertLess(migrate, web)
+        self.assertIn('wait -n "$collector_pid" "$web_pid"', script)
+        self.assertIn("trap shutdown TERM INT", script)
 
 
 class CollectionAuditModelTests(CollectionTestCase):

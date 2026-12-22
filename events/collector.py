@@ -39,6 +39,8 @@ logger = logging.getLogger(__name__)
 FIRST_ATTEMPT_DELAY = timedelta(minutes=2)
 RETRY_DELAYS = tuple(timedelta(minutes=minutes) for minutes in (4, 8, 15, 30, 60))
 RUN_INTERVAL_SECONDS = 60
+RECONCILIATION_RETRY_DELAY = timedelta(minutes=15)
+RECONCILIATION_MAX_FAILURES = 3
 _url_is_web = URLValidator(schemes=["http", "https"])
 _url_in_text = re.compile(r"https?://[^\s]+")
 
@@ -129,6 +131,7 @@ class ReleaseResult:
     events: tuple[Event, ...]
     changes: tuple[EventChange, ...] = ()
     error: str | None = None
+    exhausted_events: tuple[Event, ...] = ()
 
     @property
     def failed(self) -> bool:
@@ -198,6 +201,7 @@ class Collector:
         self,
         *,
         reconcile: bool = False,
+        force: bool = False,
         now: datetime | None = None,
         event_id: int | None = None,
         indicator: str | None = None,
@@ -206,6 +210,8 @@ class Collector:
         now = _aware(now or timezone.now())
         if event_id is not None and indicator is not None:
             raise ValueError("event_id and indicator filters are mutually exclusive")
+        if force and event_id is None and indicator is None:
+            raise ValueError("force requires an event_id or indicator filter")
         queryset = Event.objects.select_related("indicator", "collection_state").filter(
             indicator__is_active=True, release_at__lte=now - FIRST_ATTEMPT_DELAY
         )
@@ -213,19 +219,21 @@ class Collector:
             queryset = queryset.filter(pk=event_id)
         if indicator is not None:
             queryset = queryset.filter(Q(indicator__slug=indicator) | Q(indicator__name=indicator))
-        if reconcile:
-            queryset = queryset.filter(
-                Q(actual__isnull=True)
-                | Q(release_at__gte=now - timedelta(days=self.reconciliation_days))
-            )
-        else:
-            queryset = queryset.filter(
-                Q(collection_state__isnull=True)
-                | Q(
-                    collection_state__status=CollectionState.Status.RETRYING,
-                    collection_state__next_attempt_at__lte=now,
+        # A narrow forced refresh ignores retry state and the revision window.
+        if not force:
+            if reconcile:
+                queryset = queryset.filter(
+                    Q(actual__isnull=True)
+                    | Q(release_at__gte=now - timedelta(days=self.reconciliation_days))
                 )
-            )
+            else:
+                queryset = queryset.filter(
+                    Q(collection_state__isnull=True)
+                    | Q(
+                        collection_state__status=CollectionState.Status.RETRYING,
+                        collection_state__next_attempt_at__lte=now,
+                    )
+                )
         # Newest first so a fresh release is processed before old catch-up work.
         events = queryset.order_by("-release_at", "indicator__name", "pk")
         return [event for event in events if self.registry.for_event(event) is not None]
@@ -234,23 +242,62 @@ class Collector:
         self,
         *,
         reconcile: bool = False,
+        force: bool = False,
         now: datetime | None = None,
         event_id: int | None = None,
         indicator: str | None = None,
         dry_run: bool = False,
     ) -> RunReport:
         now = _aware(now or timezone.now())
-        events = self.eligible_events(
-            reconcile=reconcile, now=now, event_id=event_id, indicator=indicator
+        full_reconciliation = (
+            reconcile and event_id is None and indicator is None and not force and not dry_run
         )
-        results = tuple(self._run_release(work, dry_run=dry_run) for work in self._work(events))
-        reconciliation_recorded = (
-            reconcile and event_id is None and indicator is None and not dry_run
+        if full_reconciliation:
+            state, _created = CollectorState.objects.get_or_create(pk=1)
+            attempted_today = (
+                state.last_reconciliation_attempt_at is not None
+                and timezone.localtime(state.last_reconciliation_attempt_at).date()
+                == timezone.localtime(now).date()
+            )
+            state.last_reconciliation_attempt_at = now
+            if not attempted_today:
+                state.reconciliation_failure_count = 0
+            state.save(
+                update_fields=["last_reconciliation_attempt_at", "reconciliation_failure_count"]
+            )
+        events = self.eligible_events(
+            reconcile=reconcile,
+            force=force,
+            now=now,
+            event_id=event_id,
+            indicator=indicator,
+        )
+        results = tuple(
+            self._run_release(work, dry_run=dry_run, force=force) for work in self._work(events)
+        )
+        if full_reconciliation and any(release.failed for release in results):
+            state = CollectorState.objects.get(pk=1)
+            state.reconciliation_failure_count += 1
+            state.save(update_fields=["reconciliation_failure_count"])
+        reconciliation_recorded = full_reconciliation and not any(
+            release.failed for release in results
         )
         if reconciliation_recorded:
-            CollectorState.objects.update_or_create(pk=1, defaults={"last_reconciliation_at": now})
+            state = CollectorState.objects.get(pk=1)
+            state.last_reconciliation_at = timezone.now()
+            state.last_reconciliation_for_date = timezone.localtime(
+                state.last_reconciliation_attempt_at
+            ).date()
+            state.reconciliation_failure_count = 0
+            state.save(
+                update_fields=[
+                    "last_reconciliation_at",
+                    "last_reconciliation_for_date",
+                    "reconciliation_failure_count",
+                ]
+            )
         return RunReport(
-            "reconcile" if reconcile else "due",
+            "force" if force else "reconcile" if reconcile else "due",
             results,
             reconciliation_recorded=reconciliation_recorded,
         )
@@ -271,7 +318,7 @@ class Collector:
             grouped.setdefault(key, _Work(registration, [])).events.append(event)
         return list(grouped.values())
 
-    def _run_release(self, work: _Work, *, dry_run: bool) -> ReleaseResult:
+    def _run_release(self, work: _Work, *, dry_run: bool, force: bool = False) -> ReleaseResult:
         events = tuple(work.events)
         adapter = work.registration.adapter
         try:
@@ -291,17 +338,30 @@ class Collector:
             # consume the release's bounded retry budget.
             raise
         except Exception as exc:
-            return self._failed_release(work, exc, dry_run=dry_run)
+            return self._failed_release(work, exc, dry_run=dry_run, force=force)
 
-    def _failed_release(self, work: _Work, exc: Exception, *, dry_run: bool) -> ReleaseResult:
+    def _failed_release(
+        self, work: _Work, exc: Exception, *, dry_run: bool, force: bool = False
+    ) -> ReleaseResult:
         diagnostic = _diagnostic(exc)
         events = tuple(work.events)
         states = {
             state.event_id: state
             for state in CollectionState.objects.filter(event_id__in=[event.pk for event in events])
         }
+        preserve_status_for = {
+            event.pk
+            for event in events
+            if force
+            and event.pk in states
+            and states[event.pk].status == CollectionState.Status.COLLECTED
+        }
         attempt_counts = {
-            event.pk: (states[event.pk].attempt_count if event.pk in states else 0) + 1
+            event.pk: (
+                states[event.pk].attempt_count
+                if event.pk in preserve_status_for
+                else (states[event.pk].attempt_count if event.pk in states else 0) + 1
+            )
             for event in events
         }
         logger.warning(
@@ -314,15 +374,19 @@ class Collector:
             ",".join(f"{event_pk}:{count}" for event_pk, count in attempt_counts.items()),
             diagnostic,
         )
+        exhausted_events = ()
         if not dry_run:
             delays = {}
+            newly_exhausted = []
             for event in events:
-                failed_before = attempt_counts[event.pk] - 1
+                failed_before = states[event.pk].attempt_count if event.pk in states else 0
                 delays[event.pk] = (
                     self.retry_delays[failed_before]
                     if failed_before < len(self.retry_delays)
                     else None
                 )
+                if failed_before == len(self.retry_delays) and event.pk not in preserve_status_for:
+                    newly_exhausted.append(event)
             try:
                 record_failure(
                     events,
@@ -330,7 +394,9 @@ class Collector:
                     parser_version=work.registration.adapter.parser_version,
                     error=diagnostic,
                     next_attempt_delays=delays,
+                    preserve_status_for=preserve_status_for,
                 )
+                exhausted_events = tuple(newly_exhausted)
             except Exception as bookkeeping_error:
                 # Keep independent releases isolated without exposing database
                 # internals, tracebacks or adapter payloads in logs.
@@ -339,7 +405,9 @@ class Collector:
                     work.registration.source_release,
                     type(bookkeeping_error).__name__,
                 )
-        return ReleaseResult(work.registration, events, error=diagnostic)
+        return ReleaseResult(
+            work.registration, events, error=diagnostic, exhausted_events=exhausted_events
+        )
 
 
 def _aware(value: datetime) -> datetime:
@@ -429,9 +497,27 @@ def reconciliation_due(now: datetime) -> bool:
     if (local_now.hour, local_now.minute) < (scheduled.hour, scheduled.minute):
         return False
     state = CollectorState.objects.filter(pk=1).first()
-    if state is None or state.last_reconciliation_at is None:
+    if state is None:
         return True
-    return timezone.localtime(state.last_reconciliation_at).date() < local_now.date()
+    completed_for_date = state.last_reconciliation_for_date
+    if completed_for_date is None and state.last_reconciliation_at is not None:
+        # Backward compatibility for state recorded before the explicit Sydney
+        # coverage date existed. New writes set it only after a successful sweep.
+        completed_for_date = timezone.localtime(state.last_reconciliation_at).date()
+    if completed_for_date == local_now.date():
+        return False
+    if state.last_reconciliation_attempt_at is not None:
+        attempted_today = (
+            timezone.localtime(state.last_reconciliation_attempt_at).date() == local_now.date()
+        )
+        if attempted_today and state.reconciliation_failure_count >= RECONCILIATION_MAX_FAILURES:
+            return False
+        if (
+            attempted_today
+            and now - state.last_reconciliation_attempt_at < RECONCILIATION_RETRY_DELAY
+        ):
+            return False
+    return True
 
 
 class CollectorLock:
@@ -457,3 +543,15 @@ class CollectorLock:
             fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
             self._handle.close()
             self._handle = None
+
+
+class RunnerLock(CollectorLock):
+    """Prevent duplicate foreground runners without blocking one-shot diagnostics."""
+
+    def __init__(self, path: Path | None = None) -> None:
+        if path is None:
+            collection_path = Path(settings.COLLECTOR_LOCK_PATH)
+            path = collection_path.with_name(
+                f"{collection_path.stem}.runner{collection_path.suffix}"
+            )
+        super().__init__(path)

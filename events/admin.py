@@ -176,7 +176,13 @@ class ResultRevisionInline(AuditInline, admin.TabularInline):
 
 @admin.register(CollectorState)
 class CollectorStateAdmin(AuditAdmin):
-    list_display = ("__str__", "last_reconciliation_at")
+    list_display = (
+        "__str__",
+        "last_reconciliation_at",
+        "last_reconciliation_attempt_at",
+        "last_reconciliation_for_date",
+        "reconciliation_failure_count",
+    )
 
 
 @admin.register(FetchAttempt)

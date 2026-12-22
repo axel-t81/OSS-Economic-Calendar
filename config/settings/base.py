@@ -112,6 +112,7 @@ COLLECTOR_LOCK_PATH = Path(
         _database_path.with_name(f"{_database_path.name}.collector.lock"),
     )
 )
+COLLECTOR_ALERT_EMAIL = os.environ.get("DJANGO_COLLECTOR_ALERT_EMAIL", "").strip()
 
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
@@ -131,7 +132,7 @@ STATIC_URL = "static/"
 STATICFILES_DIRS = [BASE_DIR / "static"]
 STATIC_ROOT = BASE_DIR / "staticfiles"
 
-# Email — the daily "yesterday's results" digest will use these.
+# Email — shared by collector failure alerts and the future daily digest.
 # Development defaults to the console backend; production switches to SMTP.
 EMAIL_BACKEND = os.environ.get(
     "DJANGO_EMAIL_BACKEND", "django.core.mail.backends.console.EmailBackend"
@@ -141,6 +142,7 @@ EMAIL_PORT = int(os.environ.get("DJANGO_EMAIL_PORT", "587"))
 EMAIL_HOST_USER = os.environ.get("DJANGO_EMAIL_HOST_USER", "")
 EMAIL_HOST_PASSWORD = os.environ.get("DJANGO_EMAIL_HOST_PASSWORD", "")
 EMAIL_USE_TLS = os.environ.get("DJANGO_EMAIL_USE_TLS", "true").lower() in {"true", "1", "yes"}
+EMAIL_TIMEOUT = int(os.environ.get("DJANGO_EMAIL_TIMEOUT", "30"))
 DEFAULT_FROM_EMAIL = os.environ.get(
     "DJANGO_DEFAULT_FROM_EMAIL", "OSS Economic Calendar <no-reply@example.com>"
 )

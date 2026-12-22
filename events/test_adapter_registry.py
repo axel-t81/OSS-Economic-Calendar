@@ -19,10 +19,44 @@ from .adapters.nab import SUPPORTED_INDICATORS as NAB_SUPPORTED
 from .adapters.rba import SUPPORTED_INDICATORS as RBA_SUPPORTED
 from .adapters.sp_global import EXCLUDED_INDICATORS as SP_GLOBAL_EXCLUDED
 from .adapters.sp_global import SUPPORTED_INDICATORS as SP_GLOBAL_SUPPORTED
+from .adapters.td_mi import EXCLUDED_INDICATORS as TD_MI_EXCLUDED
+from .adapters.td_mi import SUPPORTED_INDICATORS as TD_MI_SUPPORTED
 from .adapters.westpac import EXCLUDED_INDICATORS as WESTPAC_EXCLUDED
 from .adapters.westpac import SUPPORTED_INDICATORS as WESTPAC_SUPPORTED
 from .collector import Collector, adapter_registry
-from .models import Event, FetchAttempt, Indicator
+from .models import CollectionState, Event, FetchAttempt, Indicator
+
+PUBLISHER_METADATA = (
+    (Indicator.Source.ABS, ABS_SUPPORTED, ABS_EXCLUDED),
+    (Indicator.Source.RBA, RBA_SUPPORTED, {}),
+    (Indicator.Source.WESTPAC_MI, WESTPAC_SUPPORTED, WESTPAC_EXCLUDED),
+    (Indicator.Source.ANZ, ANZ_SUPPORTED, ANZ_EXCLUDED),
+    (Indicator.Source.AI_GROUP, AI_GROUP_SUPPORTED, AI_GROUP_EXCLUDED),
+    (Indicator.Source.NAB, NAB_SUPPORTED, NAB_EXCLUDED),
+    (Indicator.Source.COTALITY, COTALITY_SUPPORTED, COTALITY_EXCLUDED),
+    (Indicator.Source.SP_GLOBAL, SP_GLOBAL_SUPPORTED, SP_GLOBAL_EXCLUDED),
+    (Indicator.Source.TD_MI, TD_MI_SUPPORTED, TD_MI_EXCLUDED),
+)
+
+
+def _metadata_keys(source: str, metadata: dict) -> set[tuple[str, str, str]]:
+    return {
+        (source, source_release, name)
+        for source_release, names in metadata.items()
+        for name in names
+    }
+
+
+SUPPORTED_KEYS = {
+    key
+    for source, supported, _excluded in PUBLISHER_METADATA
+    for key in _metadata_keys(source, supported)
+}
+EXCLUDED_KEYS = {
+    key
+    for source, _supported, excluded in PUBLISHER_METADATA
+    for key in _metadata_keys(source, excluded)
+}
 
 
 class ProductionAdapterRegistryTests(TestCase):
@@ -31,45 +65,8 @@ class ProductionAdapterRegistryTests(TestCase):
         management.call_command("seed_indicators", verbosity=0)
 
     def test_registry_exactly_matches_the_published_support_matrix(self) -> None:
-        expected = (
-            {
-                (Indicator.Source.ABS, release, name)
-                for release, names in ABS_SUPPORTED.items()
-                for name in names
-            }
-            | {
-                (Indicator.Source.RBA, release, name)
-                for release, names in RBA_SUPPORTED.items()
-                for name in names
-            }
-            | {
-                (Indicator.Source.WESTPAC_MI, release, name)
-                for release, names in WESTPAC_SUPPORTED.items()
-                for name in names
-            }
-            | {
-                (Indicator.Source.ANZ, release, name)
-                for release, names in ANZ_SUPPORTED.items()
-                for name in names
-            }
-            | {
-                (Indicator.Source.AI_GROUP, release, name)
-                for release, names in AI_GROUP_SUPPORTED.items()
-                for name in names
-            }
-            | {
-                (Indicator.Source.NAB, release, name)
-                for release, names in NAB_SUPPORTED.items()
-                for name in names
-            }
-            | {
-                (Indicator.Source.COTALITY, release, name)
-                for release, names in COTALITY_SUPPORTED.items()
-                for name in names
-            }
-        )
         registered = set()
-        for indicator in Indicator.objects.all():
+        for indicator in Indicator.objects.filter(is_active=True):
             candidate = Event(
                 indicator=indicator,
                 reference_period=self._period(indicator),
@@ -78,67 +75,32 @@ class ProductionAdapterRegistryTests(TestCase):
             registration = adapter_registry.for_event(candidate)
             if registration is not None:
                 registered.add((indicator.source, indicator.source_release, indicator.name))
-        self.assertEqual(registered, expected)
+        self.assertEqual(registered, SUPPORTED_KEYS)
 
-    def test_every_abs_catalogue_indicator_is_explicitly_supported_or_excluded(self) -> None:
-        supported = {name for names in ABS_SUPPORTED.values() for name in names}
-        excluded = {name for names in ABS_EXCLUDED.values() for name in names}
-        catalogue = set(
-            Indicator.objects.filter(source=Indicator.Source.ABS).values_list("name", flat=True)
-        )
-        self.assertFalse(supported & excluded)
-        self.assertEqual(supported | excluded, catalogue)
-        self.assertTrue(all(reason for names in ABS_EXCLUDED.values() for reason in names.values()))
+    def test_every_active_catalogue_indicator_is_explicitly_supported_or_excluded(self) -> None:
+        catalogue = list(Indicator.objects.filter(is_active=True))
+        catalogue_keys = {
+            (indicator.source, indicator.source_release, indicator.name) for indicator in catalogue
+        }
 
-    def test_every_cal22_catalogue_indicator_is_explicitly_supported_or_excluded(self) -> None:
-        cases = (
-            (Indicator.Source.WESTPAC_MI, WESTPAC_SUPPORTED, WESTPAC_EXCLUDED),
-            (Indicator.Source.ANZ, ANZ_SUPPORTED, ANZ_EXCLUDED),
-            (Indicator.Source.AI_GROUP, AI_GROUP_SUPPORTED, AI_GROUP_EXCLUDED),
-        )
-        for source, support, exclusions in cases:
-            with self.subTest(source=source):
-                supported = {name for names in support.values() for name in names}
-                excluded = {name for names in exclusions.values() for name in names}
-                catalogue = set(
-                    Indicator.objects.filter(source=source).values_list("name", flat=True)
-                )
-                self.assertFalse(supported & excluded)
-                self.assertEqual(supported | excluded, catalogue)
-                self.assertTrue(
-                    all(reason for names in exclusions.values() for reason in names.values())
-                )
-
-    def test_every_cal23_catalogue_indicator_is_explicitly_supported_or_excluded(self) -> None:
-        cases = (
-            (Indicator.Source.NAB, NAB_SUPPORTED, NAB_EXCLUDED),
-            (Indicator.Source.COTALITY, COTALITY_SUPPORTED, COTALITY_EXCLUDED),
-        )
-        for source, support, exclusions in cases:
-            with self.subTest(source=source):
-                supported = {name for names in support.values() for name in names}
-                excluded = {name for names in exclusions.values() for name in names}
-                catalogue = set(
-                    Indicator.objects.filter(source=source).values_list("name", flat=True)
-                )
-                self.assertFalse(supported & excluded)
-                self.assertEqual(supported | excluded, catalogue)
-                self.assertTrue(
-                    all(reason for names in exclusions.values() for reason in names.values())
-                )
-
-    def test_every_cal24_sp_global_indicator_is_explicitly_manual_only(self) -> None:
-        supported = {name for names in SP_GLOBAL_SUPPORTED.values() for name in names}
-        excluded = {name for names in SP_GLOBAL_EXCLUDED.values() for name in names}
-        catalogue = list(Indicator.objects.filter(source=Indicator.Source.SP_GLOBAL))
-        self.assertFalse(supported)
-        self.assertFalse(supported & excluded)
-        self.assertEqual(excluded, {indicator.name for indicator in catalogue})
-        self.assertEqual(len(catalogue), 6)
+        self.assertEqual(len(catalogue), 57)
+        self.assertEqual(len(SUPPORTED_KEYS), 46)
+        self.assertEqual(len(EXCLUDED_KEYS), 11)
+        self.assertFalse(SUPPORTED_KEYS & EXCLUDED_KEYS)
+        self.assertEqual(SUPPORTED_KEYS | EXCLUDED_KEYS, catalogue_keys)
         self.assertTrue(
-            all(reason for names in SP_GLOBAL_EXCLUDED.values() for reason in names.values())
+            all(
+                reason
+                for _source, _supported, excluded in PUBLISHER_METADATA
+                for names in excluded.values()
+                for reason in names.values()
+            )
         )
+
         for indicator in catalogue:
+            key = (indicator.source, indicator.source_release, indicator.name)
+            if key not in EXCLUDED_KEYS:
+                continue
             with self.subTest(indicator=indicator.name):
                 candidate = Event(
                     indicator=indicator,
@@ -147,34 +109,60 @@ class ProductionAdapterRegistryTests(TestCase):
                 )
                 self.assertIsNone(adapter_registry.for_event(candidate))
 
-    def test_cal24_released_events_never_enter_collection_or_receive_writes(self) -> None:
+    def test_cal24_and_cal25_publishers_are_entirely_manual_only(self) -> None:
+        cases = (
+            (Indicator.Source.SP_GLOBAL, SP_GLOBAL_SUPPORTED, SP_GLOBAL_EXCLUDED, 6),
+            (Indicator.Source.TD_MI, TD_MI_SUPPORTED, TD_MI_EXCLUDED, 1),
+        )
+        for source, supported, excluded, expected_count in cases:
+            with self.subTest(source=source):
+                catalogue = set(
+                    Indicator.objects.filter(source=source, is_active=True).values_list(
+                        "name", flat=True
+                    )
+                )
+                self.assertFalse(supported)
+                self.assertEqual(len(catalogue), expected_count)
+                self.assertEqual({name for names in excluded.values() for name in names}, catalogue)
+
+    def test_manual_only_events_never_enter_collection_or_receive_writes(self) -> None:
         now = timezone.now()
+        manual_only = [
+            indicator
+            for indicator in Indicator.objects.filter(is_active=True)
+            if (indicator.source, indicator.source_release, indicator.name) in EXCLUDED_KEYS
+        ]
         events = [
             Event.objects.create(
                 indicator=indicator,
                 reference_period=self._period(indicator),
                 release_at=now - timedelta(days=1),
             )
-            for indicator in Indicator.objects.filter(source=Indicator.Source.SP_GLOBAL)
+            for indicator in manual_only
         ]
+        self.assertEqual(len(events), 11)
+        original_updated_at = {event.pk: event.updated_at for event in events}
         collector = Collector()
         self.assertFalse(collector.eligible_events(now=now))
         self.assertFalse(collector.eligible_events(now=now, reconcile=True))
+        self.assertFalse(collector.eligible_events(now=now, force=True, event_id=events[0].pk))
 
         report = collector.run(now=now, reconcile=True)
 
         self.assertEqual(report.event_count, 0)
         self.assertEqual(FetchAttempt.objects.count(), 0)
+        self.assertEqual(CollectionState.objects.count(), 0)
         for event in events:
             event.refresh_from_db()
             self.assertIsNone(event.actual)
             self.assertIsNone(event.previous)
+            self.assertEqual(event.updated_at, original_updated_at[event.pk])
 
     def test_every_supported_event_enters_the_queue_at_plus_two_minutes(self) -> None:
         now = timezone.now()
         released_at = now - timedelta(minutes=2)
         expected = set()
-        for indicator in Indicator.objects.all():
+        for indicator in Indicator.objects.filter(is_active=True):
             candidate = Event(
                 indicator=indicator,
                 reference_period=self._period(indicator),
@@ -194,7 +182,7 @@ class ProductionAdapterRegistryTests(TestCase):
         due = collector.eligible_events(now=released_at + timedelta(seconds=120))
         self.assertFalse(early)
         self.assertEqual({event.pk for event in due}, expected)
-        self.assertTrue(expected)
+        self.assertEqual(len(expected), 46)
 
     @staticmethod
     def _period(indicator: Indicator) -> date:

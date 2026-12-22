@@ -207,7 +207,21 @@ class CollectorState(models.Model):
     last_reconciliation_at = models.DateTimeField(
         null=True,
         blank=True,
-        help_text="When the last complete, unfiltered daily reconciliation finished.",
+        help_text="When the last successful, unfiltered daily reconciliation finished.",
+    )
+    last_reconciliation_attempt_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="When the last full daily reconciliation was attempted, successful or not.",
+    )
+    last_reconciliation_for_date = models.DateField(
+        null=True,
+        blank=True,
+        help_text="Sydney date whose full reconciliation last completed successfully.",
+    )
+    reconciliation_failure_count = models.PositiveSmallIntegerField(
+        default=0,
+        help_text="Failed full reconciliation attempts since the last success or Sydney-day reset.",
     )
 
     def __str__(self) -> str:
