@@ -25,14 +25,17 @@ TOPIC_URL = f"{WESTPAC_ROOT}/topic.consumersentiment"
 SENTIMENT_RELEASE = "Westpac-Melbourne Institute Survey of Consumer Sentiment"
 SENTIMENT_INDEX = "Westpac-Melbourne Institute Consumer Sentiment Index"
 LEADING_RELEASE = "Westpac-Melbourne Institute Leading Index of Economic Activity"
-LEADING_MOM = "Westpac-Melbourne Institute Leading Index of Economic Activity (MoM)"
+LEADING_ANNUALISED = (
+    "Westpac-Melbourne Institute Leading Index of Economic Activity (6-month annualised)"
+)
 
 SUPPORTED_INDICATORS = {SENTIMENT_RELEASE: frozenset({SENTIMENT_INDEX})}
 EXCLUDED_INDICATORS = {
     LEADING_RELEASE: {
-        LEADING_MOM: (
-            "Westpac publishes a six-month annualised growth rate relative to trend, "
-            "not the catalogue's month-on-month percentage change."
+        LEADING_ANNUALISED: (
+            "The catalogue now matches Westpac's six-month annualised growth measure, "
+            "but dependable automated discovery is unverified. Maintain reviewed values "
+            "from official releases through the documented CSV recovery path."
         )
     }
 }

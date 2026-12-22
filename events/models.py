@@ -26,6 +26,7 @@ class Indicator(models.Model):
         QOQ = "qoq", "vs previous quarter"
         YOY = "yoy", "vs same period last year"
         LEVEL = "level", "Level (index or value)"
+        SIX_MONTH_ANNUALISED = "6m_ann", "6-month annualised growth"
 
     class Source(models.TextChoices):
         ABS = "abs", "Australian Bureau of Statistics"

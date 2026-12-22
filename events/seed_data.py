@@ -525,13 +525,14 @@ INDICATORS: list[dict] = [
     ),
     # --- Other monthly ---
     _indicator(
-        "Westpac-Melbourne Institute Leading Index of Economic Activity (MoM)",
-        "Leading Economic Index (MoM)",
+        "Westpac-Melbourne Institute Leading Index of Economic Activity (6-month annualised)",
+        "Leading Economic Index (6-month annualised)",
         MONTHLY,
-        "mom",
+        "6m_ann",
         PCT,
         "westpac_mi",
         "Westpac-Melbourne Institute Leading Index of Economic Activity",
+        "Westpac's six-month annualised growth rate relative to trend, not a MoM change.",
     ),
     _indicator(
         "TD Securities-Melbourne Institute Inflation Gauge (MoM)",
@@ -560,6 +561,9 @@ RENAMED: dict[str, str] = {
     "Exports of Goods and Services (MoM)": "Exports of Goods (MoM)",
     "Imports of Goods and Services (MoM)": "Imports of Goods (MoM)",
     "Commodity Price Index (YoY)": "Index of Commodity Prices (YoY, SDR)",
+    "Westpac-Melbourne Institute Leading Index of Economic Activity (MoM)": (
+        "Westpac-Melbourne Institute Leading Index of Economic Activity (6-month annualised)"
+    ),
 }
 
 # Dropped from the catalogue. Existing rows are deactivated, never deleted, so

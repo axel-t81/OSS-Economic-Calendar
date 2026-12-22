@@ -138,14 +138,22 @@ The topic's unrelated latest-article cards are not treated as Consumer Sentiment
 article slug, PDF name, pagination URL, or private API endpoint is constructed. An inaccessible,
 unreadable, delayed, or ambiguous index fails with a diagnostic and remains on the manual CSV path.
 
-### Westpac Leading Index exclusion
+### Westpac Leading Index manual-only series
 
-`Westpac-Melbourne Institute Leading Index of Economic Activity (MoM)` is deliberately **not
-registered**. Westpac's current Leading Index release describes a **six-month annualised growth
-rate**, indicating likely activity relative to trend three to nine months ahead. That is not the
-catalogue's month-on-month percentage measure. The annualised current/previous values and their
-month-to-month difference must not be inserted as MoM actuals. Continue maintaining this indicator
-through reviewed CSV batches unless the publisher and catalogue bases are explicitly reconciled.
+`Westpac-Melbourne Institute Leading Index of Economic Activity (6-month annualised)` is
+deliberately **not registered**. The catalogue uses Westpac's published **six-month
+annualised growth rate**, indicating likely activity relative to trend three to nine
+months ahead; it does not use a month-on-month measure or derive one from index levels.
+Actual and previous must be the explicit annualised values printed in each event's own
+release, including any explicitly marked revised comparison. Later rounded or revised
+values do not rewrite that release's first-published actual unless a deliberate reviewed
+recovery documents the revision.
+
+The [Leading Index topic](https://www.westpaciq.com.au/topic.leadingindex) identifies the
+official topic, but its embedded article-discovery metadata could not be verified
+sufficiently for a safe adapter. Continue maintaining this series through reviewed CSV
+batches from the official articles. Do not construct future article slugs or substitute
+Consumer Sentiment discovery rules.
 
 ## ANZ–Indeed
 
