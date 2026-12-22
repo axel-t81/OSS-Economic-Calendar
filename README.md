@@ -91,13 +91,19 @@ validates; `--dry-run` shows what would change.
 ## Automated result collection
 
 `refresh_results` collects publisher actual/previous values through explicitly
-registered ABS, RBA, Westpac, ANZ, Ai Group, NAB, and Cotality adapters. The
-[publisher support matrix](docs/publisher-support.md) lists every supported indicator and every
-catalogue exclusion, including the Westpac Leading Index basis mismatch. Unlisted or excluded
-series remain on the manual CSV path above; the collector never guesses a value, derives a
-different basis, or uses a third-party actual. S&P Global PMI is deliberately manual-only after
-the permitted-access investigation; the [S&P decision and recovery runbook](docs/publisher-support.md#sp-global)
-lists the affected indicators and official-route evidence.
+registered ABS, RBA, Westpac, ANZ, Ai Group, NAB, and Cotality adapters. The active
+catalogue has **57 indicators: 46 automated and 11 manual-only**. The
+[publisher support matrix](docs/publisher-support.md) lists every supported indicator,
+exact discovery route and exclusion, including the Westpac Leading Index basis mismatch,
+three preliminary-building-approvals exclusions, six S&P Global PMIs, and the TD-MI
+Inflation Gauge. Unlisted or excluded series remain on the manual CSV path above; the
+collector never guesses a value, derives a different basis, or uses a third-party actual.
+S&P and TD-MI have no adapter registration, so their events never enter due collection,
+retries, or reconciliation. See the matrix's access decisions and recovery runbooks.
+
+The [collector operations runbook](docs/collector-operations.md) covers deployment,
+locks, targeted/forced refresh, reconciliation, alerts, audit/revision triage, CSV
+recovery, and the production acceptance evidence still to be collected.
 
 Preview or process work due now:
 
@@ -105,7 +111,9 @@ Preview or process work due now:
 uv run python manage.py refresh_results --dry-run
 uv run python manage.py refresh_results
 uv run python manage.py refresh_results --event-id 123 --dry-run
+uv run python manage.py refresh_results --event-id 123
 uv run python manage.py refresh_results --indicator unemployment-rate --dry-run
+uv run python manage.py refresh_results --indicator unemployment-rate
 ```
 
 The first attempt is due two elapsed minutes after `release_at`. Unavailable or
@@ -113,6 +121,21 @@ malformed releases retry after 4, 8, 15, 30 and 60 minutes, then stop due-mode
 polling and wait for daily reconciliation. Attempt state is persisted, so a past
 retry is picked up after downtime. Successful writes preserve consensus and the
 release schedule, and one source release's indicator rows are written atomically.
+A failed one-shot exits nonzero; the always-on runner logs tick failures and survives.
+
+Use `--force` with exactly one event or indicator filter to bypass retry/exhaustion or
+reconciliation-window selection after triage:
+
+```bash
+uv run python manage.py refresh_results --event-id 123 --force --dry-run
+uv run python manage.py refresh_results --event-id 123 --force
+uv run python manage.py refresh_results --indicator unemployment-rate --force
+uv run python manage.py refresh_results --reconcile --event-id 123 --force
+```
+
+Force does **not** bypass the release+2-minute embargo, exact adapter allow-list, or
+publisher validation. It cannot make a manual-only series collectible and cannot be
+used without `--event-id` or `--indicator`.
 
 Run an independent reconciliation manually:
 
@@ -123,17 +146,25 @@ uv run python manage.py refresh_results --reconcile
 
 Reconciliation checks every registered released event with a missing actual, plus
 the recent revision window (45 days by default). The foreground runner checks due
-work every minute and automatically starts reconciliation at 03:00 Sydney time,
-including after downtime:
+work every minute using monotonic start-to-start cadence and automatically starts
+reconciliation at 03:00 Sydney time, including after downtime:
 
 ```bash
 uv run python manage.py refresh_results --run
 ```
 
-`--run` cannot be combined with one-shot modes or filters. A filtered reconciliation
-does not mark the global daily sweep complete. The runner holds a non-blocking lock
-beside the SQLite database for its lifetime; a second invocation prints
-`Collector already running; no work performed.` and exits without fetching or writing.
+A full, unfiltered, non-dry reconciliation records its attempt time. Only a full sweep
+with no failed source release records completion; failed sweeps become eligible again
+after 15 minutes. Filtered, forced, or dry reconciliation does not alter global
+scheduler state. `--run` cannot be combined with one-shot modes, filters, `--force`,
+`--reconcile`, or `--dry-run`.
+
+The runner holds `<DJANGO_DB_PATH>.collector.runner.lock` for its lifetime. Each
+scheduled pass and manual one-shot separately holds the existing
+`<DJANGO_DB_PATH>.collector.lock` only while working, so one-shots can run between
+ticks but never overlap collection. A second runner or concurrent one-shot prints a
+no-work diagnostic and exits without fetching or writing. Both locks use `flock`;
+stale files after process death are harmless and active lock files must not be deleted.
 
 For a production invocation, select production settings explicitly and supply their
 normal environment contract (`DJANGO_SECRET_KEY`, `DJANGO_ALLOWED_HOSTS`, and the
@@ -143,14 +174,28 @@ persistent `DJANGO_DB_PATH`):
 DJANGO_SETTINGS_MODULE=config.settings.production uv run python manage.py refresh_results --run
 ```
 
+The committed production entrypoint runs migrations and then starts this runner and
+Gunicorn together on the same single Fly Machine/volume. Deploy/restart verification,
+lock inspection/recovery, and safe retry/revision reproduction are in the
+[collector operations runbook](docs/collector-operations.md).
+
 Normal output lists each updated/unchanged event and finishes with a release/event
 summary. Failures include the source release, event IDs, attempt counts and a bounded
 diagnostic; response bodies, credentials and arbitrary exception payloads are not
-logged. Inspect `Collection state`, `Fetch attempts` and `Result revisions` in the
-Django admin for persistent diagnostics and old/new value evidence. Publisher adapters use
-`events.http.HttpClient` for timeouts, request pacing, response-size limits and conditional
-requests. Their audit notes identify the exact release table, workbook, article lead/headline,
-or prior decision behind each value; failed or ambiguous parsing leaves stored values untouched.
+logged. Inspect `Collection state`, `Fetch attempts`, `Result revisions`, and
+`Collector state` in the Django admin for persistent diagnostics, reconciliation
+timestamps, and old/new value evidence. Publisher adapters use `events.http.HttpClient`
+for timeouts, request pacing, response-size limits and conditional requests. Their
+audit notes identify the exact release table, workbook, article lead/headline, or prior
+decision behind each value; failed or ambiguous parsing leaves stored values untouched.
+
+Set optional `DJANGO_COLLECTOR_ALERT_EMAIL` to notify one recipient when an event newly
+transitions to retry exhaustion. It uses the existing SMTP/from settings, does not send
+mail for every retry, and logs delivery failures without stopping collection. See
+[alert setup](docs/collector-operations.md#optional-exhaustion-alert-email).
+
+The calendar does not poll for collector updates. Values appear on browser reload or
+the next htmx navigation/filter request; there is no automatic page-refresh timer.
 
 ## Environment variables
 
@@ -223,6 +268,12 @@ Required production secret names:
 - `DJANGO_EMAIL_USE_TLS`
 - `DJANGO_DEFAULT_FROM_EMAIL`
 
+Optional collector setting:
+
+- `DJANGO_COLLECTOR_ALERT_EMAIL` — one recipient for retry-exhaustion notifications;
+  uses the SMTP/from settings above. The recipient is not inherently secret, but it may
+  be staged with `fly secrets` if preferred. Leave it unset to disable collector mail.
+
 See [.env.example](.env.example) for the corresponding local variables. Generate
 and stage the Django key without printing it (the `=-` form reads standard
 input):
@@ -248,10 +299,13 @@ fly secrets list --app oss-market-calendar
 fly deploy
 ```
 
-`docker-entrypoint.sh` runs `migrate --noinput` before starting Gunicorn.
-Migrations deliberately do **not** use Fly's `release_command`: volumes are not
-available during release commands, so `/data/db.sqlite3` would be inaccessible.
-The image build runs `collectstatic`; WhiteNoise serves the collected assets.
+`docker-entrypoint.sh` runs `migrate --noinput` before starting both Gunicorn and the
+always-on `refresh_results --run` process on the same Machine. Migrations deliberately
+do **not** use Fly's `release_command`: volumes are not available during release
+commands, so `/data/db.sqlite3` would be inaccessible. The image build runs
+`collectstatic`; WhiteNoise serves the collected assets. Keep the one-Machine shape and
+verify both processes after each deploy or restart using the
+[collector operations runbook](docs/collector-operations.md#deploy-and-restart).
 
 After the first successful deployment, seed the catalogue, import the committed
 batches, and create the production admin user:
@@ -283,10 +337,15 @@ fly logs --app oss-market-calendar --no-tail       # recent lines, then exit
 fly ssh console --app oss-market-calendar -C "/app/.venv/bin/python /app/manage.py check --deploy"
 ```
 
-The deployed acceptance check is HTTPS at
+The basic deployed acceptance check is HTTPS at
 `https://oss-market-calendar.fly.dev/`, successful CSS/htmx responses under
 `/static/`, a working `/admin/` login, and unchanged event/indicator counts after
-`fly apps restart oss-market-calendar`.
+`fly apps restart oss-market-calendar`. Collector acceptance additionally requires
+runner/lock/restart evidence and a real supported on-time publisher release. The
+planned 6 January 2027 11:30 Sydney ABS CPI +2/+2–3-minute protocol is in the
+[operations runbook](docs/collector-operations.md#planned-live-acceptance-abs-cpi-6-january-2027).
+CAL-25/CAL-17 stay open until that real evidence is recorded; this README does not
+claim it has already happened.
 
 To verify SMTP connectivity and authentication **without sending email**, open a
 Django shell through `fly ssh console` and run:
